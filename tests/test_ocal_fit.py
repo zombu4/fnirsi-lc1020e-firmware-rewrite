@@ -164,14 +164,15 @@ class FitTest(unittest.TestCase):
             for c6 in range(4):
                 self.assertLess(err(o.zeta[8 * c8 + c6], zt[(c8, c6)] * nt[2]), TOL)
 
-    def test_magnitude_bits_without_phase_anchor(self):
-        # one 100 kohm resistor at 1 kHz: a magnitude anchor (up to 100 kohm) but no phase anchor
-        # (up to 10 kohm), so zeta phase cannot be identified; nu phase can (differences at one zeta)
-        f = fit(synth(rvals=(100000.0,))).fits[2]
+    def test_phase_bits_without_magnitude_anchor(self):
+        # one 50 ohm resistor at 1 kHz: a phase anchor (no lower limit below 5 kHz) but no magnitude
+        # anchor (95 ohm .. 100 kohm), so zeta magnitude cannot be identified; nu magnitude can
+        # (differences at one zeta)
+        f = fit(synth(fi=2, rvals=(50.0,))).fits[2]
         zm = sum(1 << (8 * c8 + c6) for c8 in range(4) for c6 in range(4))
-        self.assertEqual((f.raw.zmag, f.raw.zpha, f.raw.nmag, f.raw.npha), (zm, 0, 0xF, 0xF))
+        self.assertEqual((f.raw.zmag, f.raw.zpha, f.raw.nmag, f.raw.npha), (0, zm, 0xF, 0xF))
         self.assertFalse(f.ok)
-        self.assertTrue(any('zeta phase' in r for r in f.reasons), f.reasons)
+        self.assertTrue(any('zeta magnitude' in r for r in f.reasons), f.reasons)
         self.assertEqual((f.out.zmag, f.out.zpha, f.out.nmag, f.out.npha), (0, 0, 0, 0))
 
     def test_all_or_nothing_names_the_cell(self):
@@ -265,6 +266,104 @@ class FitTest(unittest.TestCase):
         self.assertFalse(of.factor_in_bounds(float('inf'), 0.0))
         self.assertTrue(of.factor_in_bounds(0.5, 0.0))        # exactly 0.25
         self.assertTrue(of.factor_in_bounds(2.0, 0.0))        # exactly 4
+
+
+OWNER = (99.986, 1000.0, 9997.9, 99988.0)       # the owner's references (decision of 2026-11-28)
+
+
+def anchored(fi, r):
+    """(magnitude anchor, phase anchor) of a resistor r at fi, from ocal_fit's own _anchors."""
+    a = of._anchors(fi, {'R': (r, 1e-3)}, {'R'}, 0j, 0j, 0.0)
+    return bool(a['mag']), bool(a['pha'])
+
+
+def cells_run(fi, cells, zeta, nu, levels=3, auto=None):
+    """A run dict: for each resistor value r in cells, one window per level at every cell (c8, c6, c5)
+    of cells[r]; auto = {r: cell} marks the autoranged cell of each resistor."""
+    resistors = {'R%g' % r: {'value': r, 'uncertainty': 1e-3} for r in cells}
+    wins = []
+    for r, cl in cells.items():
+        for lv in range(levels):
+            for (c8, c6, c5) in cl:
+                z = complex(r, 0.0) / (zeta[(c8, c6)] * nu[c5])
+                wins.append(mkwin(fi, lv, c8, c6, c5, noisy(z), 'R%g' % r,
+                                  auto=auto is not None and auto.get(r) == (c8, c6, c5)))
+    return {'resistors': resistors, 'windows': wins}
+
+
+class AnchorLimitTest(unittest.TestCase):
+    """The limits of the owner's decision of 2026-11-28: magnitude 95 ohm .. 100 kohm
+    below 5 kHz and 95 ohm .. 10 kohm at 10 / 100 kHz; phase up to 100 kohm below 5 kHz and
+    95 ohm .. 10 kohm at 10 / 100 kHz; relative slack 1e-9."""
+
+    def test_limits_below_5_khz(self):
+        for fi in (0, 1, 2, 5):
+            self.assertEqual(anchored(fi, 95.0), (True, True))
+            self.assertEqual(anchored(fi, 94.9), (False, True))        # phase has no lower limit
+            self.assertEqual(anchored(fi, 99.986), (True, True))
+            self.assertEqual(anchored(fi, 50.0), (False, True))
+            self.assertEqual(anchored(fi, 99988.0), (True, True))
+            self.assertEqual(anchored(fi, 1e5), (True, True))
+            self.assertEqual(anchored(fi, 1.001e5), (False, False))
+            self.assertEqual(anchored(fi, 1e6), (False, False))
+
+    def test_limits_at_10_and_100_khz(self):
+        for fi in (3, 4):
+            self.assertEqual(anchored(fi, 95.0), (True, True))
+            self.assertEqual(anchored(fi, 94.9), (False, False))
+            self.assertEqual(anchored(fi, 99.986), (True, True))
+            self.assertEqual(anchored(fi, 100.0), (True, True))
+            self.assertEqual(anchored(fi, 5000.0), (True, True))       # was no phase anchor (2 kohm)
+            self.assertEqual(anchored(fi, 9997.9), (True, True))
+            self.assertEqual(anchored(fi, 1e4), (True, True))
+            self.assertEqual(anchored(fi, 1.001e4), (False, False))
+            self.assertEqual(anchored(fi, 99988.0), (False, False))
+
+    def test_phase_sigma_keeps_the_parasitic_terms(self):
+        # 100 kohm at 1 kHz and 10 kohm at 100 kHz: sigma = sqrt(1e-4^2 + (w L / R)^2 + (w R C)^2)
+        for fi, r in ((2, 1e5), (4, 1e4)):
+            w = 2 * math.pi * of.FREQ_HZ[fi]
+            a = of._anchors(fi, {'R': (r, 1e-3)}, {'R'}, 0j, 0j, 0.0)['pha'][0]
+            exp = math.sqrt(of.PHASE_FLOOR ** 2 + (w * of.PARA_L / r) ** 2 + (w * r * of.PARA_C) ** 2)
+            self.assertAlmostEqual(a['sigma'], exp, delta=1e-12)
+            self.assertGreater(a['sigma'], of.PHASE_FLOOR)
+
+
+class OwnerSetTest(unittest.TestCase):
+    """The owner's four references, each in its own c8 row (c8 = 0..3 for 99.986 ohm .. 99988 ohm,
+    c6 0..3, c5 0..3, three levels): the rows share only nu, so a row's zeta is identified only through
+    its resistor's anchor. Bridge windows (a resistor in a cell of its neighbour's row) join the rows."""
+
+    def setUp(self):
+        self.zeta, self.nu = draw_truth(range(4), range(4), range(4))
+        self.cells = {r: [(k, c6, c5) for c6 in range(4) for c5 in range(4)] for k, r in enumerate(OWNER)}
+        self.auto = {r: (k, 1, 1) for k, r in enumerate(OWNER)}
+
+    def bits(self, f):
+        row = lambda m, k: (m >> (8 * k)) & 0xF
+        return [(row(f.raw.zmag, k), row(f.raw.zpha, k)) for k in range(4)], (f.raw.nmag, f.raw.npha)
+
+    def test_1_khz_every_row_anchored(self):
+        f = of.fit_run(cells_run(2, self.cells, self.zeta, self.nu, auto=self.auto)).fits[2]
+        self.assertTrue(f.ok, f.reasons)
+        self.assertEqual(self.bits(f), ([(0xF, 0xF)] * 4, (0xF, 0xF)))
+
+    def test_10_khz_row_3_needs_bridges(self):
+        f = of.fit_run(cells_run(3, self.cells, self.zeta, self.nu, auto=self.auto)).fits[3]
+        # row 0 (99.986 ohm): magnitude and phase anchor; row 3 (99988 ohm): no anchor
+        self.assertEqual(self.bits(f), ([(0xF, 0xF), (0xF, 0xF), (0xF, 0xF), (0x0, 0x0)], (0xF, 0xF)))
+        self.assertFalse(f.ok)
+        self.assertEqual(sorted(c['cell'] for c in f.bad_cells), [[3, 1, 1]])
+
+    def test_10_khz_with_bridges(self):
+        cells = dict(self.cells)
+        cells[OWNER[0]] = cells[OWNER[0]] + [(1, 0, c5) for c5 in range(4)]     # 99.986 ohm in a 1 kohm cell
+        cells[OWNER[3]] = cells[OWNER[3]] + [(2, 3, c5) for c5 in range(4)]     # 99988 ohm in a 10 kohm cell
+        f = of.fit_run(cells_run(3, cells, self.zeta, self.nu, auto=self.auto)).fits[3]
+        self.assertTrue(f.ok, f.reasons)
+        self.assertEqual(self.bits(f), ([(0xF, 0xF)] * 4, (0xF, 0xF)))
+        for (k, c6, c5) in [(k, c6, c5) for k in range(4) for c6 in range(4) for c5 in range(4)]:
+            self.assertLess(err(f.out.product(k, c6, c5), self.zeta[(k, c6)] * self.nu[c5]), TOL)
 
 
 def sample_factors():

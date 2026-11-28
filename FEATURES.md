@@ -49,6 +49,8 @@ What the firmware does and how, part by part. The [README](README.md) has the sh
 - **Own calibration area** at 0x08062000..0x08065FFF (two slots, written only by `ocal.s` through the
   settings gate): per-range / per-gain complex gain calibration, clip limits, settle times and a level
   monitor. Commands 0x30..0x37 and event 0x98 (`PROTOCOL.md` 5.7 and 16); host fit `tools/ocal_fit.py`.
+  The host collector `tools/ocal_run.py` takes its readings over USB (backups first, nothing written
+  to flash, the settings it changed put back at the end) and writes the run file `ocal_fit.py` reads.
 
 ## Settings and power (`firmware/own/save.s`, `firmware/own/power.s`, `firmware/own/xtal.s`)
 

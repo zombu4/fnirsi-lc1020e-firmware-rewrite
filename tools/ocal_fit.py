@@ -21,16 +21,16 @@ RUNFILE (JSON object):
         "a_v","a_i"          amplitudes of the V and I channel in counts (> 0)
         "sigma2_v","sigma2_i"  noise variance of one quadrature component of the complex amplitude of
                              the V and I channel, in counts squared (>= 0)
-        "autoranged"  true when the meter's autoranging chose this cell (3.3 step 2)
-        "target"   a NAME of "resistors", or "short" / "open" (3.3 step 2a)
+        "autoranged"  true when the meter's autoranging chose this cell (the autoranged readings of the run)
+        "target"   a NAME of "resistors", or "short" / "open" (the terminal readings of the run)
         "insertion" (short / open only, optional integer, default 0): which insertion of the bar
     ]
     "meta": {"time": u32, "note": "ASCII, at most 28 characters"}          optional
-    "sections": optional constants of the other sections, written as given after the checks of 2.4:
+    "sections": optional constants of the other sections, written as given after the per-factor and GAIN checks below:
         "clip": [[ [lo, hi] x 8 ] x 2]   "settle": [[u16 x 6] x 7]
         "monitor": {"mask": u32, "kv": [f x 6]}   "bias": u16
 
-Model per frequency (3.3 step 3): log Znom = log Zx - log zeta[c8][c6] - log nu[c5] with complex logs;
+Model per frequency: log Znom = log Zx - log zeta[c8][c6] - log nu[c5] with complex logs;
 the real part (ln |Znom|, "mag") and the imaginary part (arg Znom in radians, "pha") are two separate
 real linear systems. Unknowns: zeta (index 8*c8 + c6), nu (c5; nu[g] = 1 where g = the reached c5
 with the most resistor windows, the lowest c5 on a tie) and one Zx per resistor.
@@ -40,13 +40,16 @@ the relative error variance s2 / A^2 in magnitude and the same in radians in pha
 by I adds both: var = sigma2_v / a_v^2 + sigma2_i / a_i^2, weight = 1 / var, the same for the mag and
 the pha row of the window.
 
-Anchors (3.2): magnitude rows for resistors of 100 ohm .. 100 kohm below 5 kHz and 100 ohm .. 10 kohm
-at 10 kHz and 100 kHz (10 ohm never); phase rows for resistors up to 10 kohm below 5 kHz (no lower
-limit) and 100 ohm .. 2 kohm at 10 kHz and 100 kHz. The anchor value is Z_anchor = Zs + 1 / (1/R + Yo):
+Anchors (limits widened by the owner on 2026-11-28): magnitude rows for resistors
+of 95 ohm .. 100 kohm below 5 kHz and 95 ohm .. 10 kohm at 10 kHz and 100 kHz (10 ohm never; 95 lets
+a 100-ohm part a little below its nominal value anchor); phase rows for resistors up to 100 kohm below
+5 kHz (no lower limit) and 95 ohm .. 10 kohm at 10 kHz and 100 kHz, each limit with a relative slack of
+1e-9. The parasitic terms of the phase sigma below weight the high-value parts (10 kohm at 100 kHz:
+w R C = 1.9e-3 rad). The anchor value is Z_anchor = Zs + 1 / (1/R + Yo):
 ln |Z_anchor| and arg Z_anchor (which is the anchor phase 0 when Zs and Yo are absent).
 Magnitude sigma = sqrt(u^2 + (dZs/R)^2) with u the resistor's relative uncertainty and dZs half the
 largest distance between the insertion means of the short; phase sigma = sqrt(1e-4^2 + (w L/R)^2 +
-(w R C)^2 + (dZs/R)^2) rad with the assumed parasitics L = 10 nH, C = 0.3 pF of 3.2 (the 1e-4 rad
+(w R C)^2 + (dZs/R)^2) rad with the assumed parasitics L = 10 nH, C = 0.3 pF (the 1e-4 rad
 floor is an engineering choice [J]). Weight = 1 / sigma^2.
 
 Short and open: per frequency the windows of target "short" and "open" are referred back by the fitted
@@ -62,13 +65,13 @@ A factor is identified when its unit vector lies in the row space with the gauge
 row of the null-space basis is at most NULL_TOL = 1e-6. Mag bit and pha bit are set from the two
 systems separately.
 
-Checks (3.4): (a) anchor residual |r| / sigma <= 3 else the worst anchor is dropped and the fit
+Checks: (a) anchor residual |r| / sigma <= 3 else the worst anchor is dropped and the fit
 repeated; (b) residual ratio sqrt(sum w r^2 / sum (1 - h)) over the window rows (h = leverage) <= 3 for
-the frequency and for each (frequency, level), mag and pha; (c) the bounds of 2.4 per factor: finite
+the frequency and for each (frequency, level), mag and pha; (c) the value bounds per factor: finite
 float32, 0.25 <= re^2 + im^2 <= 4, re > 0, 4 re^2 >= re^2 + im^2; a factor outside clears both its
 bits; (d) all-or-nothing: every autoranged cell of the resistor windows needs zeta mag, zeta pha,
 nu mag and nu pha bits, there must be at least one autoranged cell; else the frequency gets all four
-masks 0 and the failing cells / checks are named. (e) D14: the steps between neighbouring codes.
+masks 0 and the failing cells / checks are named. (e) the steps between neighbouring codes.
 
 Output GAIN section: id 1, length 1992 (+4 header): per fi 0..5 zeta mag mask u32 (bit 8*c8 + c6),
 zeta pha mask u32, nu mag mask u8 (bit c5), nu pha mask u8, pad u16 = 0, zeta[32] (re f32, im f32) at
@@ -81,19 +84,19 @@ import math
 import struct
 import sys
 
-FREQ_HZ = (100.0, 120.0, 1000.0, 10000.0, 100000.0, 60.0)    # host list order of 1.2, fi 0..5
+FREQ_HZ = (100.0, 120.0, 1000.0, 10000.0, 100000.0, 60.0)    # host list order, fi 0..5
 RANK_TOL = 1e-9          # QR: a pivot below this fraction of the first pivot ends the rank
 NULL_TOL = 1e-6          # identifiability: norm of the null-space part of a factor's unit vector
-RESID_K = 3.0            # 3.4: residual RMS at most 3 x the expected RMS
-ANCHOR_K = 3.0           # 3.4: anchor residual at most 3 x its uncertainty
-PARA_L = 10e-9           # assumed series inductance of a leaded resistor (3.2) [J]
-PARA_C = 0.3e-12         # assumed parallel capacitance (3.2) [J]
+RESID_K = 3.0            # residual RMS at most 3 x the expected RMS
+ANCHOR_K = 3.0           # anchor residual at most 3 x its uncertainty
+PARA_L = 10e-9           # assumed series inductance of a leaded resistor [J]
+PARA_C = 0.3e-12         # assumed parallel capacitance [J]
 PHASE_FLOOR = 1e-4       # radians, lowest phase anchor sigma [J]
-LOW_MAG = (100.0, 1e5)   # magnitude anchors below 5 kHz, ohms
-HIGH_MAG = (100.0, 1e4)  # magnitude anchors at 10 kHz and 100 kHz
-LOW_PHA = (0.0, 1e4)     # phase anchors below 5 kHz
-HIGH_PHA = (100.0, 2e3)  # phase anchors at 10 kHz and 100 kHz
-BODY_MAX = 0xA00 - 0x40  # staging buffer of the meter minus the record header (2.4)
+LOW_MAG = (95.0, 1e5)    # magnitude anchors below 5 kHz, ohms (owner 2026-11-28: low end 95 ohm)
+HIGH_MAG = (95.0, 1e4)   # magnitude anchors at 10 kHz and 100 kHz
+LOW_PHA = (0.0, 1e5)     # phase anchors below 5 kHz (owner 2026-11-28: up to 100 kohm)
+HIGH_PHA = (95.0, 1e4)   # phase anchors at 10 kHz and 100 kHz (owner 2026-11-28: 95 ohm .. 10 kohm)
+BODY_MAX = 0xA00 - 0x40  # staging buffer of the meter minus the record header
 SEC_META, SEC_GAIN, SEC_CLIP, SEC_SETTLE, SEC_MONITOR, SEC_BIAS = 0, 1, 2, 3, 4, 5
 GAIN_LEN = 6 * (12 + 32 * 8 + 8 * 8)       # 1992
 COMPS = ('mag', 'pha')
@@ -223,7 +226,7 @@ def _f32(x):
 
 
 def factor_in_bounds(re, im):
-    """The value rules of 2.4 for one factor: finite float32, 0.25 <= re^2 + im^2 <= 4, re > 0 and
+    """The value rules for one factor: finite float32, 0.25 <= re^2 + im^2 <= 4, re > 0 and
     4 re^2 >= re^2 + im^2."""
     try:
         r, i = _f32(re), _f32(im)
@@ -294,7 +297,7 @@ def gain_section(fits):
 
 
 def validate_gain_section(sec):
-    """The GAIN rules of 2.4 on a packed section (with header): structure, pad 0, and for every
+    """The GAIN rules on a packed section (with header): structure, pad 0, and for every
     factor with a bit set the bounds. Raises ValueError naming the frequency and factor."""
     if len(sec) != 4 + GAIN_LEN or struct.unpack_from('<HH', sec, 0) != (SEC_GAIN, GAIN_LEN):
         raise ValueError('GAIN section: wrong header or length')
@@ -307,12 +310,12 @@ def validate_gain_section(sec):
             if ((zm | zp) >> i) & 1:
                 re, im = struct.unpack_from('<ff', sec, base + 12 + 8 * i)
                 if not factor_in_bounds(re, im):
-                    raise ValueError('GAIN fi %d: zeta[%d] (%g, %g) outside the bounds of 2.4' % (fi, i, re, im))
+                    raise ValueError('GAIN fi %d: zeta[%d] (%g, %g) outside the value bounds' % (fi, i, re, im))
         for c in range(8):
             if ((nm | npa) >> c) & 1:
                 re, im = struct.unpack_from('<ff', sec, base + 12 + 256 + 8 * c)
                 if not factor_in_bounds(re, im):
-                    raise ValueError('GAIN fi %d: nu[%d] (%g, %g) outside the bounds of 2.4' % (fi, c, re, im))
+                    raise ValueError('GAIN fi %d: nu[%d] (%g, %g) outside the value bounds' % (fi, c, re, im))
 
 
 def _section(sid, body):
@@ -321,7 +324,7 @@ def _section(sid, body):
 
 
 def build_body(gain=None, meta=None, clip=None, settle=None, monitor=None, bias=None):
-    """The record body: the sections given, ascending ids (1.2), each checked by the rules of 2.4.
+    """The record body: the sections given, ascending ids, each checked by the value rules above.
     gain: the bytes of gain_section(); meta: (time u32, note str <= 28 ASCII); clip: [2][8] of (lo, hi);
     settle: [7][6] ms; monitor: (mask, [6 kV]); bias: u16 limit. A section left None is absent."""
     out = b''
@@ -446,7 +449,7 @@ def _anchor_ok(r, lim):
 
 
 def _anchors(fi, resistors, targets, zs, yo, dzs):
-    """Anchor rows of 3.2 for the resistors in targets: {'mag': [...], 'pha': [...]} of dicts with
+    """Anchor rows for the resistors in targets: {'mag': [...], 'pha': [...]} of dicts with
     target, value, sigma, dropped, resid."""
     hz = FREQ_HZ[fi]
     w = 2.0 * math.pi * hz
@@ -586,7 +589,7 @@ def _residuals(sols, res):
 
 
 def _steps(f):
-    """D14: steps between neighbouring codes of the identified factors (zeta along c6 and c8, nu along
+    """Steps between neighbouring codes of the identified factors (zeta along c6 and c8, nu along
     c5): largest |ln magnitude ratio| and largest phase difference in degrees."""
     pairs = []
     for c8 in range(4):
@@ -614,7 +617,7 @@ def _steps(f):
 
 
 def fit_frequency(fi, resistors, wins):
-    """Fit one frequency (3.3 steps 3 to 5) from its windows; see the module docstring."""
+    """Fit one frequency from its windows; see the module docstring."""
     ff = FreqFit(fi)
     res = [w for w in wins if w.target not in ('short', 'open')]
     shorts = [w for w in wins if w.target == 'short']
@@ -647,7 +650,7 @@ def fit_frequency(fi, resistors, wins):
     ff.raw = _factors_from(cols, gauge, sols, c5s)
     ff.resid = _residuals(sols, res)
     ff.steps = _steps(ff.raw)
-    # 2.4 bounds: a factor outside clears both its bits (value stays (1, 0))
+    # value bounds: a factor outside clears both its bits (value stays (1, 0))
     out = Factors()
     r = ff.raw
     for i in range(32):
@@ -670,7 +673,7 @@ def fit_frequency(fi, resistors, wins):
             out.npha |= r.npha & (1 << c)
         else:
             ff.violations.append({'kind': 'nu', 'index': c, 're': z.real, 'im': z.imag})
-    # all-or-nothing (F12): residuals, then the autoranged cells
+    # all-or-nothing: residuals, then the autoranged cells
     for comp in COMPS:
         if ff.resid[comp]['all'] > RESID_K:
             ff.reasons.append('%s residual ratio %.3g > %g over the frequency' % (comp, ff.resid[comp]['all'], RESID_K))
@@ -757,7 +760,7 @@ def report_text(rf):
             for n in ff.terminal['notes']:
                 lines.append('    ' + n)
         s = ff.steps
-        lines.append('  D14 steps over %d neighbour pairs: max %.3g in magnitude, %.3g deg%s'
+        lines.append('  steps over %d neighbour pairs: max %.3g in magnitude, %.3g deg%s'
                      % (s['n'], s['max_mag'], s['max_phase_deg'], '; the correction changes little' if s['little'] else ''))
     return '\n'.join(lines)
 
