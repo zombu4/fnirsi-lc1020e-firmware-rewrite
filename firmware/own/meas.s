@@ -2619,7 +2619,22 @@ own_tim1_setup:
 @   n, 0, 0x80, 0x100, 0x400, 0x20, 0x2000, 0), set_or_clear_bits(block, 2, 1), enabled;
 @   fn_0800ad68(0x3A, 0, 0, 1); TIM6 0x40001000 with period 72000000 / f / n - 1, fn_0800c6dc(
 @   TIM6, 0x20), set_or_clear_bit_0_0800c404(TIM6, 1): the vendor's sequence.
+@   Revision 7 (OCAL_LEVEL): the amplitude is ocal_damp_now's test amplitude when it gives one
+@   (only under OCAL_LOCK on screen 1, no calibration, not powered off), else the level float;
+@   every entry is clamped to 0..4095 (usat; the normal levels never reach it: 0.3 V with 0.5 V
+@   bias peaks at 2620 counts), and ocal_dac_note gets the amplitude used and the clamp count.
 @ ============================================================================
+@ meas_restart_dac - for ocal.s (which calls no vendor routine): fn_08009f10, the DAC table
+@   rebuilt (own_dac_setup), the ADCs re-initialised, the measurement restarted (the marker
+@   0x200011FC cleared: meas_watch applies a settle of kind 0). Main loop only (ocal_step,
+@   h_ocal_level), as the key paths and LCR_SET call it. AAPCS.
+@ ============================================================================
+	.global	meas_restart_dac
+	.thumb_func
+	.type	meas_restart_dac, %function
+meas_restart_dac:
+	b.w	fn_08009f10
+
 	.global	own_dac_setup
 	.thumb_func
 	.type	own_dac_setup, %function
@@ -2629,6 +2644,17 @@ own_dac_setup:
 	mov	r8, r0			@ r8 = frequency
 	vpush	{d8, d9}
 	sub	sp, sp, #0x40
+	vmov.f32	s16, s0		@ the level float (ocal_damp_now changes no FP register)
+	bl	ocal_damp_now		@ r0 = the OCAL_LEVEL test amplitude (f32 bits) or 0 (ocal.s)
+	str	r0, [sp, #0x38]		@ the amplitude used, for ocal_dac_note (0 = the level float)
+	cbz	r0, .Lds_lvl
+	vmov	s16, r0			@ the test amplitude replaces the level float
+.Lds_lvl:
+	vmov.f32	s0, s16
+	movs	r0, #0
+	str	r0, [sp, #0x3c]		@ entries clamped to 0..4095
+	ldr	r1, .Lds_100k
+	mov	r0, r8			@ the frequency
 	cmp	r0, r1
 	bhs	.Lds_hi
 	movs	r4, #180		@ n = 180
@@ -2666,10 +2692,20 @@ own_dac_setup:
 	vadd.f32	s0, s0, s17
 	vcvt.s32.f32	s0, s0
 	vmov	r0, s0
-	strh	r0, [r7, r5, lsl #1]
+	usat	r1, #12, r0		@ the DAC's codes 0..4095 (an out-of-range value saturates)
+	cmp	r1, r0
+	beq	.Lds_inr
+	ldr	r2, [sp, #0x3c]
+	adds	r2, r2, #1
+	str	r2, [sp, #0x3c]		@ one more clamped entry
+.Lds_inr:
+	strh	r1, [r7, r5, lsl #1]
 	adds	r5, r5, #1
 	cmp	r5, r4
 	blt	.Lds_fill
+	ldr	r0, [sp, #0x38]
+	ldr	r1, [sp, #0x3c]
+	bl	ocal_dac_note		@ OCS_DUSED, OCS_DCLAMP for OCAL_RAW (ocal.s)
 	ldr	r6, .Lds_ch3		@ 0x40020430, DMA2 channel 3
 	mov	r0, r6
 	bl	fn_0800864c

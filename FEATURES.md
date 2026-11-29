@@ -51,6 +51,10 @@ What the firmware does and how, part by part. The [README](README.md) has the sh
   monitor. Commands 0x30..0x37 and event 0x98 (`PROTOCOL.md` 5.7 and 16); host fit `tools/ocal_fit.py`.
   The host collector `tools/ocal_run.py` takes its readings over USB (backups first, nothing written
   to flash, the settings it changed put back at the end) and writes the run file `ocal_fit.py` reads.
+- **DAC test amplitude** (`OCAL_LEVEL` 0x38, capability bit 28, `PROTOCOL.md` 16.6): while a code lock
+  holds, the test signal can be set anywhere from 0.05 to 2.34 V (the DAC's whole range), for
+  measurements of the signal chain such as where it clips. Every release of the lock brings the
+  normal level back; nothing is written to flash.
 
 ## Settings and power (`firmware/own/save.s`, `firmware/own/power.s`, `firmware/own/xtal.s`)
 

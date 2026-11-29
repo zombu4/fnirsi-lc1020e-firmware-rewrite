@@ -346,6 +346,7 @@ resets both counters (once per press).
 | 0x35 | OCAL_RAW | - | the raw record of the last closed window, 64 bytes (section 16.3) |
 | 0x36 | OCAL_TRACE | op u8 (0 disarm, 1 arm, 2 read), start u8 (read only, 0..31) | state u8 (0 idle, 1 armed, 2 recording, 3 full), kind u8, change tick u32, count u8, n u8, then n entries {tick u32, Zm re f32, Zm im f32, flags u8 (bit 0 discarded by the settle rule, bit 1 saturated, bit 2 discarded by the ranging band rule: the first or second out-of-band acquisition in a row, not ranged), c5 u8, c6 u8, c8 u8}; n at most 31 from start, so a full trace takes two reads (start 0, start 31) |
 | 0x37 | MONITOR | - | V rms f32 (V), I rms f32 (A), A_V,ref f32, A_I,ref f32, flags u8 (bit 0 V calibrated at this frequency, bit 1 gain applied, bit 2 no reading or overload, bit 3 lock), DC midpoint ADC1 u16, ADC2 u16 (counts, no scale), window u32; 25 bytes. Section 16.5 |
+| 0x38 | OCAL_LEVEL | test amplitude f32 (+0.0 ends it, else 0.05 .. 2.34); 4 bytes; capability bit 28 | the OCAL_RAW record of the last window. Status 2 for another length or value, 6 while a calibration runs, 3 powered off, after the power-off path, off screen 1 or without OCAL_LOCK. Section 16.6 |
 
 ### 5.6 English only
 
@@ -900,7 +901,7 @@ BOOT_STATUS and BOOT_BEGIN (the free slot is erased and written again).
 
 ## 14. Capability bits and versioning
 
-INFO bits (bits 0..19 and 21..27 set in this firmware, 0x0FEFFFFF): 0 STATE / STREAM, 1 SCREEN, 2 KEY,
+INFO bits (bits 0..19 and 21..28 set in this firmware, 0x1FEFFFFF): 0 STATE / STREAM, 1 SCREEN, 2 KEY,
 3 LCR_TABLES / LCR_SET, 4 MEASURE / MEASURE_STREAM, 5 COMPARE / COMPARE_SET, 6 HOLD, 7 CALIBRATE,
 8 SETTINGS_TABLES / SET / SAVE, 9 CAL_READ, 10 SCREENSHOT, 11 MEM_READ, 12 events, 13 UPDATE_MODE,
 14 BOOT_*, 15 BATTERY, 16 POWER_OFF, 17 RESTORE_DEFAULTS, 18 settings recovery (SETTINGS_RESTORE_B,
@@ -919,6 +920,8 @@ waits up to 360 000 ms in the meter, and the CALIBRATION step counts windows and
 27 the start-up diagnostics: INFO bytes 46..57 (the previous start's progress word, this start's,
 RCC_CTRLSTS as read at start; section 6.4), and the update result kept until an INFO answer is
 queued (section 6.4).
+28 OCAL_LEVEL (section 5.7, 16.6): a DAC test amplitude while OCAL_LOCK holds; OCAL_RAW bytes
+60..63 carry the amplitude in use and its flags bit 2 a clamped DAC table (section 16.3).
 
 Rules: the protocol version changes only when the frame format or the meaning of an existing field
 changes. Within a version, records and answers grow only at the end, new commands and events get
@@ -1019,10 +1022,13 @@ LCR_SET of the range (id 5) answers status 3 while locked.
 OCAL_RAW (64 bytes), taken at every window close, also under hold: window u32, c5 u8, c6 u8, c8
 u8, lock u8, frequency u32, level f32, bias f32, N u16, class u8 (0 noise-limited, 1 resolved),
 flags u8 (bit 0 a saturated acquisition since the previous close, bit 1 the overload set
-published since then), Z_nom re f32, im f32 (K sum V' / sum I', no gain, no compensation; NaN for
+published since then, bit 2 (capability bit 28) the DAC table in use has entries clamped to
+0..4095), Z_nom re f32, im f32 (K sum V' / sum I', no gain, no compensation; NaN for
 sum I' = 0), A_V f32, A_I f32 (|sum V'| / (64 N), |sum I'| / (64 N): peak amplitude in counts),
 sigma^2 V f32, sigma^2 I f32 (noise power of the last acquisition), ADC1 max / min / midpoint u16,
-ADC2 max / min / midpoint u16 (of the last acquisition), pad 4.
+ADC2 max / min / midpoint u16 (of the last acquisition), test amplitude f32 (capability bit 28:
+the OCAL_LEVEL amplitude the DAC table in use was built with, 0 = the level; before bit 28: pad 4,
+0).
 
 ### 16.4 OCAL_WRITE, OCAL_ROLLBACK
 
@@ -1057,3 +1063,26 @@ gain was not applied); V rms = kV A_V,ref, I rms = kV A_I,ref = V / |Z| (Z befor
 compensation). V and I are NaN (0x7FC00000) without kV at the frequency or at a frequency outside
 the six; all four are NaN with no reading or the overload set (flag bit 2). The midpoints are
 counts only (no DC scale is claimed).
+
+### 16.6 OCAL_LEVEL (capability bit 28)
+
+A test amplitude for the DAC sine in place of the level float, for measurements of the signal
+chain (amplitude sweeps, the clipping point). Same scale as the level: the sine's peak is 2047.5 x
+amplitude / 2.34 counts below 100 kHz (2.1 from 100 kHz) around mid-scale, plus the bias offset;
+2.34 reaches the DAC's whole range below 100 kHz. Every table entry is clamped to 0..4095 and a
+clamped table sets OCAL_RAW flags bit 2 (from 100 kHz values above 2.1, or with bias, clamp).
+
+- Arguments: f32, 4 bytes; +0.0 ends the test amplitude; else 0.05 .. 2.34 (status 2 otherwise,
+  NaN and -0.0 included).
+- A non-zero value needs OCAL_LOCK: status 6 while a calibration runs, 3 powered off, after the
+  power-off path or off screen 1, 3 without the lock. It rebuilds the DAC table, re-initialises the
+  ADCs (with their self-calibration) and restarts the measurement (settle of kind 0), and renews the
+  lock timeout.
+- Answer: the OCAL_RAW record of the last window, from before the change. A host takes only
+  windows with a higher number whose test amplitude is the value sent.
+- The amplitude is used only while the lock holds on screen 1 with no calibration and not powered
+  off. Every release (FF FF FF, a key, a screen change, 30 s, DTR clear, a calibration, the power-off
+  path) ends it, and the next main-loop pass rebuilds the table with the level; during a
+  calibration its own restarts do. LCR_SET keeps it (a frequency or bias change rebuilds the table
+  with it).
+- Nothing is written to flash; the calibration tables, the settings and the serial are not touched.

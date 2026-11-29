@@ -70,7 +70,7 @@ import ocal_fit  # noqa: E402
 C = lc1020e.C
 FREQ_HZ = (100, 120, 1000, 10000, 100000, 60)      # LCR_SET frequency index = ocal_fit fi (ctl.s 2269-2280)
 ALLOWED = frozenset(C[k] for k in ('INFO', 'STATE', 'LCR_TABLES', 'LCR_SET', 'MEASURE', 'OCAL_INFO',
-                                   'OCAL_READ', 'OCAL_LOCK', 'OCAL_RAW', 'CAL_READ'))
+                                   'OCAL_READ', 'OCAL_LOCK', 'OCAL_RAW', 'OCAL_LEVEL', 'CAL_READ'))
 RELEASE = b'\xff\xff\xff'
 OVL_Z = 0x501502F9          # |Z| 1e10 as float32 bits: the overload / no-reading set (meas.s meas_pub_ovl)
 MEAS_LOCK = 0x04            # MEASURE byte 65 bit 2: OCAL_LOCK holds the codes (ocal.s ocal_meas_flags)
@@ -354,7 +354,7 @@ class Collector(object):
         if self.locked and not self.restoring and self.t_keep is not None and now - self.t_keep > self.plan.keepalive:
             raise Aborted('keep-alive: %.2f s since the last OCAL_LOCK / OCAL_RAW while locked (limit %g s)'
                           % (now - self.t_keep, self.plan.keepalive))
-        if cmd in (C['OCAL_LOCK'], C['OCAL_RAW']):
+        if cmd in (C['OCAL_LOCK'], C['OCAL_RAW'], C['OCAL_LEVEL']):     # each renews the lock timeout
             self.t_keep = now
         return self._request(cmd, payload, timeout=timeout, on_frame=on_frame)
 
@@ -804,6 +804,14 @@ class Collector(object):
             except Exception as e:           # every restore step runs and reports
                 fails.append('%s: %s' % (what, e))
         f = self.found
+
+        def olevel_off():                    # the DAC test amplitude ends before the release
+            st, d = self.m.request(C['OCAL_LEVEL'], struct.pack('<f', 0.0))
+            if st:
+                raise Aborted('status %d' % st)
+        info = getattr(self, 'info', None)   # set by check(); restore runs only after it
+        if info is not None and info.has(lc1020e.CAP_OLEVEL):
+            step('OCAL_LEVEL 0', olevel_off)
 
         def rel():
             st, d = self.m.request(C['OCAL_LOCK'], RELEASE)

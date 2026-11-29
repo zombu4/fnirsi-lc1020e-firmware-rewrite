@@ -1718,9 +1718,16 @@ def hunting(func):
     max(sigma^2, 1/12), dft64 of the captured buffer: below the stay-resolved threshold of meas_win); c6
     changes at least 8 times, at least 6 of them with a used acquisition since the change before (a
     window started, then cut by an own range step: in-band runs between the steps).
-    Expected, from M18_T0 to M18_END: the no-reading set published (is_set at the store of 1 to
-    0x20001200) at least every M18_GAP seconds = the 2 s of S1.8 + 0.5 s (the steps that establish the
-    hunting at its start, one display update); no output word NaN; every publish finite or the set."""
+    Expected, from M18_T0 to M18_END, by MEASUREMENT_FIX_DESIGN revision 9 rule 2 ("a window either
+    closes, or the no-reading path publishes within its stated time, 2 s after the second cut since the
+    last close, then every 2 s"): after a no-reading set (is_set at the store of 1 to 0x20001200) the
+    next publish (a set, or a closed window's value) comes within M18_GAP = the 2 s of S1.8 + 0.5 s (one
+    display update and the steps that establish the hunting); after a closed window's value publish
+    the next publish comes within M18_GAP of the second cut after it (a c6 change with a used
+    acquisition since the change before), or no second cut comes before M18_END. (Until 2026-11-29
+    only the sets were counted, so a legitimate close between them failed the case: the OCAL_LEVEL
+    build's timing let one window close at 6.32 s, c6 held 1.95 s; the next set came 2.00 s after the
+    second cut, as the rule says.) No output word NaN; every publish finite or the set."""
     blk = block_with(**{'0x%08x' % T.V_FUNC: func, '0x%08x' % V_FREQ: 1000, '0x%08x' % V_SPEED: 0})
     src = HuntNoise()
     frac = hunt_input(src, 'm18 Func %d' % func)
@@ -1742,15 +1749,25 @@ def hunting(func):
           % (func, len(c6), cut))
     pubs = [p for p in rig.probe.pubs if p['t'] > M18_T0]
     sets = [p['t'] for p in pubs if is_set(p)]
-    times = [M18_T0] + sets + [rig.m.now()]
-    gaps = [b - a for a, b in zip(times, times[1:])]
-    NOTES.append('m18 Func %d: %d publishes (%d the set), longest gap between sets %.2f s, c6 changes %d (%d '
-                 'cut a window), input lo c6 2 / 3 %.2f / %.2f, hi %.2f / %.2f out of band'
-                 % (func, len(pubs), len(sets), max(gaps), len(c6), cut, frac['lo', 2], frac['lo', 3],
+    cuts = [t2 for t1, t2 in zip(c6, c6[1:]) if any(t1 < a['t'] < t2 for a in used)]
+    end = rig.m.now()
+    ev = [(M18_T0, 'set')] + [(p['t'], 'set' if is_set(p) else 'close') for p in pubs]
+    late = []
+    for (ta, ka), tb in zip(ev, [t for t, _ in ev[1:]] + [end]):
+        if ka == 'set':
+            due = ta + M18_GAP
+        else:
+            after = [t for t in cuts if t > ta]
+            due = after[1] + M18_GAP if len(after) >= 2 else end
+        if tb > due + 1e-9 and not (tb == end and due >= end):
+            late.append('%s at %.3f: next publish %.3f, due by %.3f' % (ka, ta, tb, due))
+    closes = sum(1 for _, k in ev[1:] if k == 'close')
+    NOTES.append('m18 Func %d: %d publishes (%d the set, %d a closed window), c6 changes %d (%d cut a window), '
+                 'input lo c6 2 / 3 %.2f / %.2f, hi %.2f / %.2f out of band'
+                 % (func, len(pubs), len(sets), closes, len(c6), cut, frac['lo', 2], frac['lo', 3],
                     frac['hi', 2], frac['hi', 3]))
-    check(max(gaps) <= M18_GAP, 'm18 Func %d: no no-reading set for %.2f s (publishes %d after %.1f s, %d sets, '
-          'MO_SEQ %d, 0x2000120C %d, MO_FL 0x%X)' % (func, max(gaps), len(pubs), M18_T0, len(sets), mo(rig, 'SEQ'),
-                                                     rig.rd(V_NRCNT), mo(rig, 'FL')))
+    check(not late, 'm18 Func %d: %s (MO_SEQ %d, 0x2000120C %d, MO_FL 0x%X)'
+          % (func, '; '.join(late), mo(rig, 'SEQ'), rig.rd(V_NRCNT), mo(rig, 'FL')))
     for p in pubs:
         no_nan(p, 'm18 Func %d' % func)
         check(is_set(p) or (p['Z'] & 0x7F800000) != 0x7F800000, 'm18 Func %d: |Z| 0x%08X' % (func, p['Z']))

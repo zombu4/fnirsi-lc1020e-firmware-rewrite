@@ -1,7 +1,8 @@
 @ ocal.s - the own calibration area 0x08062000..0x08065FFF: load, atomic write, rollback, value
 @ checks, the gain correction lookup (S4.3), the clip limits (S4.5), the settle times (S4.6),
 @ the code lock, the raw window record, the settle trace and the level-monitor values (S4.8),
-@ and the commands OCAL_INFO .. OCAL_TRACE (0x30..0x36).
+@ the commands OCAL_INFO .. OCAL_TRACE (0x30..0x36), and OCAL_LEVEL (0x38, revision 7: a DAC
+@ test amplitude while the lock holds; ocal_damp_now / ocal_dac_note for meas.s own_dac_setup).
 @ Part of the FNIRSI LC1020E firmware rewrite (Thumb-2 assembly).
 @
 @ Revision 3, integrated with these choices: capability bit 26 (CAP_OCAL), the MEASURE flags
@@ -52,6 +53,11 @@
 	.equ	OCS_ASEQ,	0x08		@ sequence of the active record, 0 none
 	.equ	OCS_OSEQ,	0x0C		@ other slot's sequence (0 when CRC-invalid); with no
 						@ active record the higher CRC-valid sequence of both
+	.equ	OCS_DAMP,	0x10		@ OCAL_LEVEL: the requested DAC test amplitude (f32 bits,
+						@ 0 none); used only through ocal_damp_now
+	.equ	OCS_DUSED,	0x14		@ the amplitude the DAC table was built with (f32 bits,
+						@ 0 = the level float; ocal_dac_note)
+	.equ	OCS_DCLAMP,	0x18		@ entries of that table clamped to 0..4095 (ocal_dac_note)
 	.equ	OCS_PRES,	0x1C		@ sections present: bit = id (ids 0..7) of the active
 	.equ	OCS_REJ,	0x20		@ sections rejected at load: bit = id
 	.equ	OCS_PTR,	0x24		@ 6 section pointers, id 0..5 at +4 id:
@@ -184,7 +190,8 @@
 	.equ	RW_MAX2,	54
 	.equ	RW_MIN2,	56
 	.equ	RW_MID2,	58
-	.equ	RW_PAD,		60
+	.equ	RW_TAMP,	60		@ f32: OCS_DUSED, the DAC test amplitude in use (0 = the level)
+	.equ	RFL_DCLAMP,	4		@ flags bit 2: the DAC table in use has clamped entries
 	.equ	RAW_SIZE,	64
 @ trace entry (the OCAL_TRACE answer layout)
 	.equ	TE_TICK,	0
@@ -587,8 +594,8 @@ ocal_walk:
 @   ocal_validate_section (a failing one keeps its default, OF_SECT and its rejected bit), then
 @   T_max (the largest SETTLE value in use, at least 26, the largest default), the GAIN and
 @   MONITOR frequency bits, the flags. With no active record every pointer is its default.
-@   Reads flash, writes only OWN_OCAL words 0x00..0x47 (the lock, the transfer, the trace, the
-@   raw record and the snapshot are kept). Nothing is erased or programmed.
+@   Reads flash, writes only OWN_OCAL words 0x00..0x0C and 0x1C..0x47 (the OCAL_LEVEL words
+@   0x10..0x18, the lock, the transfer, the trace, the raw record and the snapshot are kept). Nothing is erased or programmed.
 @ ----------------------------------------------------------------------------
 	.global	ocal_load
 	.thumb_func
@@ -1478,7 +1485,9 @@ ocal_mon_get:
 @   (bit 0 a saturated acquisition since the previous close, bit 1 the overload set published
 @   since then; both then cleared), Z_nom = K sum V' / sum I' (NaN when sum I' = 0),
 @   A_V = |sum V'| / (64 N), A_I = |sum I'| / (64 N) (NaN for N = 0), the noise powers MO_SIG,
-@   the ADC1 / ADC2 max, min, midpoint halfwords of the last acquisition. Changes r1..r3, r12,
+@   the ADC1 / ADC2 max, min, midpoint halfwords of the last acquisition, flags bit 2 when the
+@   DAC table in use has clamped entries, and at 60 OCS_DUSED (the OCAL_LEVEL amplitude of
+@   that table, 0 = the level float). Changes r1..r3, r12,
 @   s0..s10 (meas_publish loads its registers after the call).
 @ ----------------------------------------------------------------------------
 	.global	ocal_raw
@@ -1517,10 +1526,15 @@ ocal_raw:
 	ldr	r0, [r6, #OM_CLS]
 	strb	r0, [r5, #RW_CLS]
 	ldr	r0, [r4, #OCS_RFL]
+	ldr	r1, [r4, #OCS_DCLAMP]	@ entries of the DAC table in use clamped (OCAL_LEVEL)
+	cmp	r1, #0
+	it	ne
+	orrne	r0, r0, #RFL_DCLAMP	@ flags bit 2
 	strb	r0, [r5, #RW_FL]
 	movs	r0, #0
 	str	r0, [r4, #OCS_RFL]
-	str	r0, [r5, #RW_PAD]
+	ldr	r0, [r4, #OCS_DUSED]	@ the test amplitude of the DAC table in use, 0 = the level
+	str	r0, [r5, #RW_TAMP]
 	vldr	s0, [r6, #OM_SUM]	@ V'r
 	vldr	s1, [r6, #OM_SUM + 4]	@ V'i
 	vldr	s2, [r6, #OM_SUM + 8]	@ I'r
@@ -1745,11 +1759,15 @@ ocal_trace_add:
 
 @ ----------------------------------------------------------------------------
 @ ocal_unlock - the lock is released (ctl.s key_step at every key event that reaches the
-@   meter's key handler: physical, injected by KEY or by a job step). Changes r0, r1.
+@   meter's key handler: physical, injected by KEY or by a job step), and with it the OCAL_LEVEL
+@   test amplitude (OCS_DAMP = 0). Changes r0, r1.
 @ ocal_step - once per ctl_loop pass: a lock is released when the screen is not 1 (any screen
 @   change, also by SCREEN), a calibration runs (0x200050E4 != 0), the power-off path ran or
 @   powered-off mode (CF_OFF_WAIT / CF_OFF), DTR is clear (also after a USB reset), or 30 s
-@   passed since the last OCAL_LOCK / OCAL_RAW.
+@   passed since the last OCAL_LOCK / OCAL_RAW / OCAL_LEVEL. While unlocked: OCS_DAMP = 0, and a
+@   DAC table built with a test amplitude (OCS_DUSED != 0) is rebuilt at once with the level
+@   (meas_restart_dac), powered-off mode included; only while a calibration runs it is left to
+@   the calibration's own restarts, which build the normal table (ocal_damp_now gives 0).
 @ ----------------------------------------------------------------------------
 	.global	ocal_unlock
 	.thumb_func
@@ -1758,6 +1776,7 @@ ocal_unlock:
 	ldr	r1, =OWN_OCAL
 	movs	r0, #0
 	str	r0, [r1, #OCS_LOCK]
+	str	r0, [r1, #OCS_DAMP]	@ no test amplitude without the lock
 	bx	lr
 
 	.global	ocal_step
@@ -1768,7 +1787,7 @@ ocal_step:
 	ldr	r4, =OWN_OCAL
 	ldr	r0, [r4, #OCS_LOCK]
 	cmp	r0, #0
-	beq	.Lsp_out
+	beq	.Lsp_unl
 	ldr	r0, =V_SCREEN
 	ldr	r0, [r0]
 	cmp	r0, #1
@@ -1792,8 +1811,138 @@ ocal_step:
 .Lsp_rel:
 	movs	r0, #0
 	str	r0, [r4, #OCS_LOCK]
+.Lsp_unl:
+	movs	r0, #0
+	str	r0, [r4, #OCS_DAMP]	@ no test amplitude without the lock
+	ldr	r0, [r4, #OCS_DUSED]
+	cmp	r0, #0
+	beq	.Lsp_out		@ the DAC table holds the level
+	bl	ocal_cal_busy
+	cmp	r0, #0
+	bne	.Lsp_out		@ a calibration: its own restarts build the normal table
+	bl	meas_restart_dac	@ the normal table now (OCS_DUSED becomes 0)
 .Lsp_out:
 	pop	{r4, pc}
+
+@ ----------------------------------------------------------------------------
+@ ocal_damp_now - for own_dac_setup (meas.s): r0 = OCS_DAMP (f32 bits) when OCAL_LOCK holds, the
+@   screen is 1, no calibration runs (ocal_cal_busy) and neither the power-off path nor
+@   powered-off mode (CF_OFF / CF_OFF_WAIT); else 0. So no caller of fn_08009f10 in any order
+@   builds a test table outside a lock on screen 1. Changes r0..r2; no FP register.
+@ ocal_dac_note - own_dac_setup after its table: r0 = the amplitude used (f32 bits, 0 = the level
+@   float), r1 = entries clamped to 0..4095 -> OCS_DUSED, OCS_DCLAMP. Changes r2.
+@ ----------------------------------------------------------------------------
+	.global	ocal_damp_now
+	.thumb_func
+	.type	ocal_damp_now, %function
+ocal_damp_now:
+	push	{r4, lr}
+	ldr	r4, =OWN_OCAL
+	ldr	r0, [r4, #OCS_LOCK]
+	cmp	r0, #0
+	beq	.Ldn_zero
+	ldr	r0, [r4, #OCS_DAMP]
+	cmp	r0, #0
+	beq	.Ldn_zero
+	ldr	r1, =V_SCREEN
+	ldr	r1, [r1]
+	cmp	r1, #1
+	bne	.Ldn_zero
+	ldr	r1, =OWN_CTL
+	ldr	r1, [r1, #CT_FLAGS]
+	tst	r1, #CF_OFF | CF_OFF_WAIT
+	bne	.Ldn_zero
+	bl	ocal_cal_busy		@ changes r0, r1
+	cmp	r0, #0
+	bne	.Ldn_zero
+	ldr	r0, [r4, #OCS_DAMP]
+	pop	{r4, pc}
+.Ldn_zero:
+	movs	r0, #0
+	pop	{r4, pc}
+
+	.global	ocal_dac_note
+	.thumb_func
+	.type	ocal_dac_note, %function
+ocal_dac_note:
+	ldr	r2, =OWN_OCAL
+	str	r0, [r2, #OCS_DUSED]
+	str	r1, [r2, #OCS_DCLAMP]
+	bx	lr
+
+@ ----------------------------------------------------------------------------
+@ h_ocal_level - OCAL_LEVEL: f32 (exactly 4 bytes), the DAC test amplitude in volts, the same
+@   scale as the level float (own_dac_setup: peak 2047.5 x amplitude / divisor counts); +0.0
+@   ends it. Another length, or a value neither +0.0 nor in 0.05 .. 2.34 (NaN included):
+@   status 2. A non-zero value: ocal_lock_ok (6 while a calibration runs; 3 powered off, after the
+@   power-off path or off screen 1), then status 3 without OCAL_LOCK; else OCS_DAMP = value, the
+@   lock tick renewed, meas_restart_dac (the table rebuilt, the ADCs re-initialised, the
+@   measurement restarted: a settle of kind 0). +0.0: OCS_DAMP = 0, and when the table holds a
+@   test amplitude and ocal_lock_ok gives 0, meas_restart_dac (otherwise ocal_step rebuilds it
+@   once the lock is gone). Answer: the OCAL_RAW record of the last window (from before the
+@   change; the host waits for a window with a higher number and pad = the value).
+@ ----------------------------------------------------------------------------
+	.global	h_ocal_level
+	.thumb_func
+	.type	h_ocal_level, %function
+h_ocal_level:
+	push	{r4, r5, r6, r7, r8, lr}
+	mov	r7, r2			@ r7 = answer
+	cmp	r1, #4
+	bne	.Llv_bad
+	ldr	r5, [r0]		@ r5 = the value bits
+	ldr	r4, =OWN_OCAL
+	cbz	r5, .Llv_off		@ +0.0: the test amplitude ends
+	vmov	s0, r5
+	vldr	s1, .Llv_min
+	vcmp.f32	s0, s1
+	vmrs	APSR_nzcv, fpscr
+	blt	.Llv_bad		@ below 0.05, negative, -0.0 or NaN (unordered)
+	vldr	s1, .Llv_max
+	vcmp.f32	s0, s1
+	vmrs	APSR_nzcv, fpscr
+	bgt	.Llv_bad		@ above 2.34 (+inf included)
+	bl	ocal_lock_ok
+	cmp	r0, #0
+	bne	.Llv_refused		@ 6 or 3
+	ldr	r0, [r4, #OCS_LOCK]
+	cmp	r0, #0
+	beq	.Llv_notnow		@ only while OCAL_LOCK holds
+	str	r5, [r4, #OCS_DAMP]
+	bl	now
+	str	r0, [r4, #OCS_LOCKT]	@ the lock timeout starts again
+	bl	meas_restart_dac
+	b	.Llv_ans
+.Llv_off:
+	str	r5, [r4, #OCS_DAMP]	@ 0
+	ldr	r0, [r4, #OCS_DUSED]
+	cmp	r0, #0
+	beq	.Llv_ans		@ the table holds the level already
+	bl	ocal_lock_ok
+	cmp	r0, #0
+	bne	.Llv_ans		@ ocal_step rebuilds it once the lock is gone
+	bl	meas_restart_dac
+.Llv_ans:
+	mov	r0, r7
+	bl	ocal_raw_copy
+	movs	r0, #S_OK
+	movs	r1, #RAW_SIZE
+	pop	{r4, r5, r6, r7, r8, pc}
+.Llv_notnow:
+	movs	r0, #S_NOT_NOW
+.Llv_refused:
+	movs	r1, #0
+	pop	{r4, r5, r6, r7, r8, pc}
+.Llv_bad:
+	movs	r0, #S_BAD_ARG
+	movs	r1, #0
+	pop	{r4, r5, r6, r7, r8, pc}
+	.p2align 2
+.Llv_min:
+	.word	0x3D4CCCCD		@ 0.05
+.Llv_max:
+	.word	0x4015C28F		@ 2.34
+	.ltorg
 
 @ ----------------------------------------------------------------------------
 @ ocal_cal_busy - r0 = 1 while a calibration runs: 0x200050E4 != 0, or the CALIBRATE job is

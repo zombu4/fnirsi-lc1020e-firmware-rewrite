@@ -58,7 +58,7 @@ C = dict(
     SETTINGS_WRITE_BLOCK=0x57, SETTINGS_ACCEPT_B=0x59,
     SETTINGS_ACCEPT_DEFAULTS=0x5A, SCREENSHOT=0x60, MEM_READ=0xF0,
     OCAL_INFO=0x30, OCAL_READ=0x31, OCAL_WRITE=0x32, OCAL_ROLLBACK=0x33, OCAL_LOCK=0x34,
-    OCAL_RAW=0x35, OCAL_TRACE=0x36, MONITOR=0x37,
+    OCAL_RAW=0x35, OCAL_TRACE=0x36, MONITOR=0x37, OCAL_LEVEL=0x38,
     UPDATE_MODE=0x84, BOOT_BEGIN=0x85, BOOT_DATA=0x86, BOOT_END=0x87, BOOT_INSTALL=0x88,
     BOOT_STATUS=0x89)
 CMD_NAME = {v: k for k, v in C.items()}
@@ -96,6 +96,10 @@ T_CAL_OLD = 126.0
 # Capability bit 26: the own calibration area (firmware/own/ocal.s, revision 3):
 # OCAL_* and MONITOR, event OCAL_CHANGED, MEASURE byte 65.
 CAP_OCAL = 26
+# Capability bit 28: OCAL_LEVEL, a DAC test amplitude while OCAL_LOCK holds (PROTOCOL.md 16.6);
+# OCAL_RAW bytes 60..63 = the amplitude in use, flags bit 2 = a clamped DAC table.
+CAP_OLEVEL = 28
+RAW_DCLAMP = 0x04
 OCAL_FLAGS = ['active', 'slot 0 valid', 'slot 1 valid', 'newer format', 'foreign UID',
               'section rejected', 'retake short/open', 'lock', 'transfer open', 'trace']
 
@@ -184,7 +188,8 @@ CAPS = ['STATE / STREAM', 'SCREEN', 'KEY', 'LCR_TABLES / LCR_SET', 'MEASURE / ME
         'MEASURE markers / save result unchanged',                 # bits 22..24
         'calibration sweep of cal.s',                              # bit 25
         'own calibration area (OCAL_*, MONITOR)',                  # bit 26
-        'start-up diagnostics (INFO 46..57)']                      # bit 27
+        'start-up diagnostics (INFO 46..57)',                      # bit 27
+        'OCAL_LEVEL (DAC test amplitude)']                         # bit 28
 # INFO bytes 46..53 (capability bit 27): progress word = 0x5350 << 16 | clock flags << 8 | stage
 # (firmware/own/own.inc BOOT_PROG, revision 17)
 BOOT_TAG = 0x5350
@@ -586,13 +591,15 @@ class OcalRaw:
     sig2_i: float
     adc1: tuple
     adc2: tuple
+    tamp: float = 0.0       # bytes 60..63: the OCAL_LEVEL amplitude of the DAC table in use
+                            # (capability bit 28; 0 = the level; before bit 28 the pad, 0)
 
     @classmethod
     def parse(cls, d):
         if len(d) < 64:
             raise MeterError('OCAL_RAW of %d bytes, expected 64' % len(d))
-        v = struct.unpack_from('<IBBBBIffHBBffffffHHHHHH', d, 0)
-        return cls(*v[:17], tuple(v[17:20]), tuple(v[20:23]))
+        v = struct.unpack_from('<IBBBBIffHBBffffffHHHHHHf', d, 0)
+        return cls(*v[:17], tuple(v[17:20]), tuple(v[20:23]), v[23])
 
 
 @dataclass
@@ -1229,6 +1236,11 @@ class Meter:
     def ocal_raw(self):
         return OcalRaw.parse(self._ok(C['OCAL_RAW']))
 
+    def ocal_level(self, volts):
+        """OCAL_LEVEL (capability bit 28, PROTOCOL.md 16.6): the DAC test amplitude, 0 ends it. The
+        answer is the raw record from before the change."""
+        return OcalRaw.parse(self._ok(C['OCAL_LEVEL'], struct.pack('<f', volts)))
+
     def ocal_trace(self, op, start=0):
         d = self._ok(C['OCAL_TRACE'], bytes((op, start)))
         st, kind, tick, count, n = struct.unpack_from('<BBIBB', d, 0)
@@ -1661,6 +1673,8 @@ def cmd_main(a, m):
         print(m.ocal_release() if a.codes == ['release'] else m.ocal_lock(*(int(x) for x in a.codes)))
     elif c == 'raw':
         print(m.ocal_raw())
+    elif c == 'olevel':
+        print(m.ocal_level(a.volts))
     elif c == 'trace':
         op = {'disarm': 0, 'arm': 1, 'read': 2}[a.op]
         if op != 2:
@@ -1848,6 +1862,8 @@ def build_parser():
     x = sp.add_parser('trace', help='OCAL_TRACE arm | read | disarm')
     x.add_argument('op', choices=('arm', 'read', 'disarm'))
     sp.add_parser('monitor', help='MONITOR')
+    x = sp.add_parser('olevel', help='OCAL_LEVEL V: DAC test amplitude 0.05..2.34 while locked, 0 ends it')
+    x.add_argument('volts', type=float)
     x = sp.add_parser('restore-block', help='SETTINGS_WRITE_BLOCK from a backup or block file')
     x.add_argument('file')
     x.add_argument('--copy', choices=('A', 'B'), default='A', help='copy of a backup file')

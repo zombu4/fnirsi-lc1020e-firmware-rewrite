@@ -2759,6 +2759,8 @@ cmd_table:
 	.word	h_ocal_trace
 	.short	C_MONITOR, 0
 	.word	h_monitor
+	.short	C_OCAL_LEVEL, 0
+	.word	h_ocal_level
 	.short	C_SET_TABLES, 0
 	.word	h_set_tables
 	.short	C_SET_SET, 0

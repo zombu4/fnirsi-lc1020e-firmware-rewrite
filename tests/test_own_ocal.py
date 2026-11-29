@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """test_own_ocal.py - the own calibration area of our build (firmware/own/ocal.s), emulator
-tests o01..o29 of the area; o30 / o31 the event OCAL_CHANGED of PROTOCOL.md 10 / 16.
+tests o01..o29 of the area; o30 / o31 the event OCAL_CHANGED of PROTOCOL.md 10 / 16; o32..o35 the
+DAC test amplitude OCAL_LEVEL of PROTOCOL.md 16.6 (and o17's OCAL_LEVEL session).
 
 Usage (from the repository root, after `make -C starter`, `make -C bootloader slot` and
 `make -C firmware own`):
@@ -38,7 +39,7 @@ Watches:
   The model has no read watch (unicorn read hooks are not used, meter_model.py header), so o22
   checks the section pointers and the walk's bound instead of the reads themselves.
 
-RUN LIMIT: the cases are 38 runs of this file at most (one per prefix; o01 is eight cases o01a..o01h,
+RUN LIMIT: the cases are 42 runs of this file at most (one per prefix; o01 is eight cases o01a..o01h,
 one per stage-1 input); o21 makes 674 commits in
 one DRig (each a small record), o03 / o05 about 150 cut runs.
 """
@@ -99,7 +100,8 @@ OCAL_PAGES = frozenset(range(OCAL_BASE, OCAL_END, 0x800))
 OCS = dict(FLAGS=0x00, ACT=0x04, ASEQ=0x08, OSEQ=0x0C, PRES=0x1C, REJ=0x20, META=0x24, GAIN=0x28, CLIP=0x2C,
            SETTLE=0x30, MON=0x34, BIAS=0x38, TMAX=0x3C, GFREQ=0x40, MFREQ=0x44, LOCK=0x48, LOCKT=0x4C,
            XNEXT=0x50, XTOT=0x54, XCRC=0x58, XON=0x5C, TST=0x60, TKIND=0x64, TTICK=0x68, TCNT=0x6C,
-           GFL=0x70, RFL=0x74, RST=0x78, KIND=0x7C, RAW=0xA0, TRACE=0xE0, STAGE=0x2E0)
+           GFL=0x70, RFL=0x74, RST=0x78, KIND=0x7C, RAW=0xA0, TRACE=0xE0, STAGE=0x2E0,
+           DAMP=0x10, DUSED=0x14, DCLAMP=0x18)     # revision 7 (OCAL_LEVEL)
 OF = dict(ACTIVE=1, V0=2, V1=4, NEWER=8, UID=16, SECT=32, RETAKE=64, LOCK=128, XFER=256, TRACE=512)
 MAGIC = 0x4C41434F
 MAXS = 0xFFFFFFFE
@@ -130,7 +132,7 @@ V_BLOCK = 0x2000057C
 
 # commands for the Ctl rig (test_own_control's table, extended here when it lacks them)
 T.C.update(OCAL_INFO=0x30, OCAL_READ=0x31, OCAL_WRITE=0x32, OCAL_ROLLBACK=0x33, OCAL_LOCK=0x34, OCAL_RAW=0x35,
-           OCAL_TRACE=0x36, MONITOR=0x37)
+           OCAL_TRACE=0x36, MONITOR=0x37, OCAL_LEVEL=0x38)
 T_COMMIT = 4.0          # tools/lc1020e.py T_SAVE for the last OCAL_WRITE chunk and OCAL_ROLLBACK (4.3)
 
 
@@ -1586,7 +1588,7 @@ OCAL_FUNCS = ('ocal_eval', 'ocal_scan', 'ocal_pick', 'ocal_target', 'ocal_nextse
               'ocal_trace_add', 'ocal_unlock', 'ocal_step', 'ocal_cal_busy', 'ocal_busy', 'ocal_lock_ok',
               'ocal_revoke', 'ocal_write_rec', 'ocal_socrc_new', 'ocal_event', 'ocal_commit', 'h_ocal_info',
               'h_ocal_read', 'h_ocal_write', 'h_ocal_rollback', 'h_ocal_lock', 'h_ocal_raw', 'ocal_raw_copy',
-              'h_ocal_trace')
+              'h_ocal_trace', 'ocal_damp_now', 'ocal_dac_note', 'h_ocal_level')
 
 
 @case
@@ -1623,6 +1625,23 @@ def o17_ram_write_watch():
         check(rig.ask(name, p)[0] == S_OK, name)
     check(rig.ask('OCAL_ROLLBACK', OK2 + b'\x00', timeout=T_COMMIT)[0] == S_OK, 'rollback')
     rig.run(3.0)
+    # revision 7: an OCAL_LEVEL session (S3 of its critique): by any code, no store to the settings /
+    # calibration RAM and no flash operation from the lock to the release and the rebuild after it
+    cal_ram, ops0 = [], len(rig.m.flash_ops())
+    h = rig.m.uc.hook_add(UC_HOOK_MEM_WRITE, lambda uc, a, ad, s, v, u: cal_ram.append((uc.reg_read(UC_ARM_REG_PC), ad)),
+                          begin=0x2000057C, end=0x2000118F)
+    for name, p in (('OCAL_LOCK', lower_cell(rig)), ('OCAL_LEVEL', struct.pack('<f', 1.5)), ('OCAL_RAW', b''),
+                    ('OCAL_LEVEL', struct.pack('<f', 0.3)), ('OCAL_LEVEL', struct.pack('<f', 0.0)),
+                    ('OCAL_LEVEL', struct.pack('<f', 2.0)), ('OCAL_LOCK', b'\xff\xff\xff')):
+        check(rig.ask(name, p)[0] == S_OK, '%s %r' % (name, p))
+        rig.run(0.3)
+    rig.run(1.0)
+    rig.m.uc.hook_del(h)
+    check(not cal_ram, 'OCAL_LEVEL session: stores to 0x2000057C..0x2000118F: %r'
+          % ['0x%08X->0x%08X' % b for b in cal_ram[:6]])
+    check(len(rig.m.flash_ops()) == ops0, 'OCAL_LEVEL session: flash operations %r' % rig.m.flash_ops()[ops0:ops0 + 4])
+    check(ctl_ocs(rig, 'DUSED') == 0 and ctl_ocs(rig, 'DAMP') == 0, 'after the release: DUSED 0x%X DAMP 0x%X'
+          % (ctl_ocs(rig, 'DUSED'), ctl_ocs(rig, 'DAMP')))
     check(not bad, 'ocal.s stores outside OWN_OCAL / the stack: %r' % ['0x%08X->0x%08X/%d' % b for b in bad[:6]])
     check(not stage, 'OWN_STAGE written during the OCAL commands: %r' % stage[:4])
     return True
@@ -1990,6 +2009,163 @@ def o31_no_ocal_changed_from_the_refusals():
         ev = struct.pack('<BII', 0, 3, OF['ACTIVE'] | OF['V0'] | OF['V1'])
         check(calls == [(E_OCAL, 9, ev)] and ev == ref_event(rig), '%s, control: ev_send calls %r, flash %s'
               % (what, calls, ref_event(rig).hex()))
+    return True
+
+
+# ---------------------------------------------------------------- o32..o35 (OCAL_LEVEL, revision 7)
+# Specification: OWN_CAL_DESIGN.md revision 7 / 7a and PROTOCOL.md 16.6. The DAC table rule is the
+# one of own_dac_setup's header (entry = (short)(sin x 2047.5 x amplitude / divisor + bias x 620 +
+# 2047.5), divisor 2.34 below 100 kHz and 2.1 from it, n = 180, 150 at 60 / 120 Hz, 36 from 100 kHz),
+# clamped to 0..4095; expected extremes are computed from that rule here (float64, +-2 counts for
+# the firmware's float32 sine at the table's grid points).
+
+DAC_TAB = 0x20005120
+
+
+def dac_table(rig):
+    f = rig.rd(V_FREQ)
+    n = 36 if f >= 100000 else 150 if f in (60, 120) else 180
+    return list(struct.unpack('<%dH' % n, rig.rd(DAC_TAB, 2 * n))), n, (2.1 if f >= 100000 else 2.34)
+
+
+def dac_expect(rig, amp):
+    """(max, min) of the table by the rule, clamped."""
+    _, n, div = dac_table(rig)
+    bias = u2f(rig.rd(V_BLOCK + 0xBC0))
+    v = [math.sin(2 * math.pi * i / n) * 2047.5 * amp / div + bias * 620.0 + 2047.5 for i in range(n)]
+    return min(4095, max(0, int(max(v)))), min(4095, max(0, int(min(v))))
+
+
+def check_table(rig, amp, what):
+    t, n, _ = dac_table(rig)
+    hi, lo = dac_expect(rig, amp)
+    check(abs(max(t) - hi) <= 2 and abs(min(t) - lo) <= 2 and max(t) <= 4095,
+          '%s: DAC table %d..%d, expected %d..%d for %.3g V' % (what, min(t), max(t), lo, hi, amp))
+
+
+def level_rig():
+    rig = Ctl(source=DutSource('R', 1000.0), patch=ocal_patch()).up()
+    rig.run(1.0)
+    rig.lock_cell = lower_cell(rig)        # kept: after a release at a test amplitude the ranging moves
+    check(rig.ask('OCAL_LOCK', rig.lock_cell)[0] == S_OK, 'lock')
+    rig.run(0.3)
+    return rig
+
+
+@case
+def o32_ocal_level_arguments_and_refusals():
+    """OCAL_LEVEL arguments and refusals (16.6): without the lock a non-zero value answers 3 and +0.0
+    answers 0; locked: 3 or 5 bytes, 0.04, 2.35, NaN, -0.0, -1, +inf answer 2 and OCS_DAMP stays 0;
+    0.05 and 2.34 answer 0 with a 64-byte record; with a calibration running (0x200050E4 = 1) a
+    non-zero value answers 6."""
+    rig = Ctl(source=DutSource('R', 1000.0), patch=ocal_patch()).up()
+    rig.run(1.0)
+    check(rig.ask('OCAL_LEVEL', struct.pack('<f', 1.0))[0] == S_NOTNOW, 'unlocked 1.0')
+    check(rig.ask('OCAL_LEVEL', struct.pack('<f', 0.0))[0] == S_OK, 'unlocked 0.0')
+    check(rig.ask('OCAL_LOCK', lower_cell(rig))[0] == S_OK, 'lock')
+    for p in (b'\x00\x00\x80', struct.pack('<f', 1.0) + b'\x00', struct.pack('<f', 0.04), struct.pack('<f', 2.35),
+              struct.pack('<I', NAN), struct.pack('<I', 0x80000000), struct.pack('<f', -1.0),
+              struct.pack('<I', 0x7F800000)):
+        st = rig.ask('OCAL_LEVEL', p)[0]
+        check(st == S_BAD and ctl_ocs(rig, 'DAMP') == 0, 'payload %s: status %d, DAMP 0x%X' % (p.hex(), st, ctl_ocs(rig, 'DAMP')))
+    for v in (0.05, 2.34):
+        st, d = rig.ask('OCAL_LEVEL', struct.pack('<f', v))
+        check(st == S_OK and len(d) == 64 and ctl_ocs(rig, 'DAMP') == f2u(v), '%g: status %d, %d bytes' % (v, st, len(d)))
+    rig.wr(V_CAL_RUN, 1)
+    st = rig.ask('OCAL_LEVEL', struct.pack('<f', 1.0))[0]
+    rig.wr(V_CAL_RUN, 0)
+    check(st == S_SAFETY, 'calibration running: status %d' % st)
+    return True
+
+
+@case
+def o33_ocal_level_table_record_and_clamp():
+    """OCAL_LEVEL 1.0 locked on 1 kohm, 1 kHz: the DAC table follows the rule for 1.0 V, OCS_DUSED =
+    1.0, no clamped entry; a later OCAL_RAW has a window number above the answer's, bytes 60..63 =
+    1.0 and flags bit 2 clear. OCAL_LEVEL 2.34: every entry in 0..4095 by the rule. LCR_SET 100 kHz
+    while locked at 2.34 (divisor 2.1): the table is rebuilt with 2.34 (OCS_DUSED), entries are
+    clamped (OCS_DCLAMP > 0) and the extremes are 4095 and 0."""
+    rig = level_rig()
+    d = rig.ask_ok('OCAL_LEVEL', struct.pack('<f', 1.0), size=64)
+    w0 = u32(d, 0)
+    rig.run(1.5)
+    check_table(rig, 1.0, '1.0 V')
+    check(ctl_ocs(rig, 'DUSED') == f2u(1.0) and ctl_ocs(rig, 'DCLAMP') == 0,
+          'DUSED 0x%X DCLAMP %d' % (ctl_ocs(rig, 'DUSED'), ctl_ocs(rig, 'DCLAMP')))
+    r = rig.ask_ok('OCAL_RAW', size=64)
+    check(u32(r, 0) > w0 and u32(r, 60) == f2u(1.0) and not r[23] & 4,
+          'OCAL_RAW window %d (answer %d), pad 0x%X, flags 0x%X' % (u32(r, 0), w0, u32(r, 60), r[23]))
+    rig.ask_ok('OCAL_LEVEL', struct.pack('<f', 2.34), size=64)
+    rig.run(0.5)
+    check_table(rig, 2.34, '2.34 V')
+    check(rig.ask('LCR_SET', b'\x02\x04')[0] == S_OK and rig.rd(V_FREQ) == 100000, 'LCR_SET 100 kHz')
+    rig.run(0.5)
+    t, n, _ = dac_table(rig)
+    check(ctl_ocs(rig, 'DUSED') == f2u(2.34) and ctl_ocs(rig, 'DCLAMP') > 0 and max(t) == 4095 and min(t) == 0,
+          '100 kHz at 2.34: DUSED 0x%X DCLAMP %d, table %d..%d (n %d)'
+          % (ctl_ocs(rig, 'DUSED'), ctl_ocs(rig, 'DCLAMP'), min(t), max(t), n))
+    return True
+
+
+@case
+def o34_ocal_level_ends_with_every_release():
+    """Every release ends the test amplitude (7a B1 / S1): locked at 1.5 V, then FF FF FF, a physical
+    key, KEY, SCREEN 2, DTR clear, 30 s without OCAL_LOCK / OCAL_RAW / OCAL_LEVEL, powered-off mode
+    (CF_OFF), OCAL_LEVEL 0: within 0.3 s OCS_DAMP = 0, OCS_DUSED = 0 and the table follows the rule
+    for the level float. A calibration start (0x200050E4 = 1): lock and OCS_DAMP 0, the table left
+    to the calibration (OCS_DUSED stays 1.5 while it runs); with 0x200050E4 back at 0 the next passes
+    rebuild it with the level."""
+    def act_off(r):
+        r.wr(CT_FLAGS, r.rd(CT_FLAGS) | CF_OFF)
+    releases = [('FF FF FF', lambda r: r.ask('OCAL_LOCK', b'\xff\xff\xff')),
+                ('physical key', lambda r: r.press(T.KEY_UP)),
+                ('KEY', lambda r: r.ask('KEY', b'\x01')),
+                ('SCREEN 2', lambda r: r.ask('SCREEN', b'\x02')),
+                ('DTR clear', lambda r: (r.host.set_control_line_state(dtr=False), r.run(0.2))),
+                ('30 s', lambda r: r.run(31.0)),
+                ('powered-off mode', act_off),
+                ('OCAL_LEVEL 0', lambda r: r.ask('OCAL_LEVEL', struct.pack('<f', 0.0)))]
+    for what, act in releases:
+        rig = level_rig()
+        rig.ask_ok('OCAL_LEVEL', struct.pack('<f', 1.5), size=64)
+        rig.run(0.5)
+        check(ctl_ocs(rig, 'DUSED') == f2u(1.5), '%s: DUSED 0x%X before' % (what, ctl_ocs(rig, 'DUSED')))
+        check_table(rig, 1.5, '%s, before' % what)
+        act(rig)
+        rig.run(0.3)
+        check(ctl_ocs(rig, 'DAMP') == 0 and ctl_ocs(rig, 'DUSED') == 0,
+              '%s: DAMP 0x%X DUSED 0x%X' % (what, ctl_ocs(rig, 'DAMP'), ctl_ocs(rig, 'DUSED')))
+        check_table(rig, u2f(rig.rd(V_LEVEL)), '%s, after' % what)
+    rig = level_rig()
+    rig.ask_ok('OCAL_LEVEL', struct.pack('<f', 1.5), size=64)
+    rig.run(0.5)
+    rig.wr(V_CAL_RUN, 1)
+    rig.run(0.3)
+    check(ctl_ocs(rig, 'LOCK') == 0 and ctl_ocs(rig, 'DAMP') == 0 and ctl_ocs(rig, 'DUSED') == f2u(1.5),
+          'calibration: LOCK 0x%X DAMP 0x%X DUSED 0x%X' % (ctl_ocs(rig, 'LOCK'), ctl_ocs(rig, 'DAMP'), ctl_ocs(rig, 'DUSED')))
+    rig.wr(V_CAL_RUN, 0)
+    rig.run(0.3)
+    check(ctl_ocs(rig, 'DUSED') == 0, 'after the calibration: DUSED 0x%X' % ctl_ocs(rig, 'DUSED'))
+    check_table(rig, u2f(rig.rd(V_LEVEL)), 'after the calibration')
+    return True
+
+
+@case
+def o35_ocal_level_does_not_survive_a_relock():
+    """No stale test amplitude in a new lock (7a S1): locked at 1.5 V, FF FF FF: OCS_DAMP is 0 in the
+    answer's pass (ocal_unlock); a new OCAL_LOCK, then LCR_SET 10 kHz (a rebuild under the new lock):
+    OCS_DUSED 0 and the table follows the level."""
+    rig = level_rig()
+    rig.ask_ok('OCAL_LEVEL', struct.pack('<f', 1.5), size=64)
+    rig.run(0.5)
+    rig.ask_ok('OCAL_LOCK', b'\xff\xff\xff')
+    check(ctl_ocs(rig, 'DAMP') == 0, 'DAMP 0x%X after the release' % ctl_ocs(rig, 'DAMP'))
+    rig.ask_ok('OCAL_LOCK', rig.lock_cell)
+    check(rig.ask('LCR_SET', b'\x02\x03')[0] == S_OK, 'LCR_SET 10 kHz')
+    rig.run(0.5)
+    check(ctl_ocs(rig, 'LOCK') != 0 and ctl_ocs(rig, 'DUSED') == 0,
+          'relock: LOCK 0x%X DUSED 0x%X' % (ctl_ocs(rig, 'LOCK'), ctl_ocs(rig, 'DUSED')))
+    check_table(rig, u2f(rig.rd(V_LEVEL)), 'relock')
     return True
 
 
