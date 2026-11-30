@@ -64,7 +64,8 @@
 @ C8 change only through the vendor ranging calls fn_0800b20c / fn_0800b000 and, while OCAL_LOCK
 @ holds them (ocal.s), through meas_lockset (the vendor setters fn_0800b164 / fn_0800af58 /
 @ fn_080093b8).
-@ Own calibration area, revision 3: S4.3 the gain correction zeta nu at meas_publish (ocal_gain; where
+@ Own calibration area, revision 3: S4.3 the gain correction at meas_publish (ocal_gain: zeta nu, from
+@ revision 8 F = (zeta g_I) (nu g_V) (1 +- b) with the amplitude tables of id 6; where
 @ it is applied the decade interpolation and the S4.2 (K) references are skipped), S4.5 the clip
 @ limits (ocal_clip), S4.6 the settle times per kind and frequency (ocal_settle, the maximum rule
 @ of meas_watch, the kind in r1 of meas_change, the bound T_max + 10), S4.4's limit from the BIAS
@@ -1863,7 +1864,8 @@ meas_add:
 @ meas_publish - the window closes (S1.3 "Publish", S1.7, S1.8). MO_SEQ + 1. Under hold
 @   nothing is written, nor while S4.4 waits for steady DC midpoints after a bias change
 @   (meas_bias_wait). Else: sum I' = 0 gives the no-reading set; Zbar = K sum V' / sum I';
-@   with OCAL GAIN for the cell (ocal_gain) Zbar = K zeta nu sum V' / sum I' and no decade
+@   with OCAL GAIN for the cell (ocal_gain) Zbar = K F sum V' / sum I' (F = zeta nu, with id 6
+@   (zeta g_I) (nu g_V) (1 +- b)) and no decade
 @   interpolation / S4.2 (K) references; the OCAL_RAW record is taken first (ocal_raw);
 @   Re, Im or |Zbar| not finite gives the overload set; theta = atan2(Im, Re) in degrees (0 for
 @   Zbar = 0, cos 1, sin 0), cos = Re / |Zbar|, sin = Im / |Zbar|. On screens 1 and 2 the
@@ -1919,10 +1921,10 @@ meas_publish:
 	vldr	s7, [r4, #MO_K]
 	vdiv.f32	s5, s5, s4
 	vdiv.f32	s6, s6, s4
-	bl	ocal_gain		@ S4.3: r0 = 1, s0 / s1 = zeta nu of the cell (keeps s4..s7)
+	bl	ocal_gain		@ S4.3: r0 = 1, s0 / s1 = the factor F of the cell (keeps s4..s7)
 	cbz	r0, .Lpb_nom
-	vmul.f32	s2, s7, s0	@ Kr = K Re(zeta nu)
-	vmul.f32	s3, s7, s1	@ Ki = K Im(zeta nu)
+	vmul.f32	s2, s7, s0	@ Kr = K Re(F)
+	vmul.f32	s3, s7, s1	@ Ki = K Im(F)
 	vmul.f32	s16, s5, s2
 	vmls.f32	s16, s6, s3	@ s16 = Re Z_inst = s5 Kr - s6 Ki
 	vmul.f32	s17, s5, s3

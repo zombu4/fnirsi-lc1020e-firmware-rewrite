@@ -2,7 +2,10 @@
 @ checks, the gain correction lookup (S4.3), the clip limits (S4.5), the settle times (S4.6),
 @ the code lock, the raw window record, the settle trace and the level-monitor values (S4.8),
 @ the commands OCAL_INFO .. OCAL_TRACE (0x30..0x36), and OCAL_LEVEL (0x38, revision 7: a DAC
-@ test amplitude while the lock holds; ocal_damp_now / ocal_dac_note for meas.s own_dac_setup).
+@ test amplitude while the lock holds; ocal_damp_now / ocal_dac_note for meas.s own_dac_setup), and
+@ (revision 8, capability bit 29) the amplitude correction of section id 6 OFFS: per frequency and
+@ gain code a 15-node table d(A) piecewise linear in s = 1000 / A, applied on top of zeta nu as
+@ exp(-d_V(A_V)) exp(+d_I(A_I)), and the reference-channel term of the window estimator.
 @ Part of the FNIRSI LC1020E firmware rewrite (Thumb-2 assembly).
 @
 @ Revision 3, integrated with these choices: capability bit 26 (CAP_OCAL), the MEASURE flags
@@ -18,8 +21,10 @@
 @ The serial (chip UID 0x1FFFF7F0..0x1FFFF7FB) is only read; the option bytes, the settings
 @ copies, the calibration tables in RAM 0x2000057C..0x2000118F and OWN_STAGE are never written.
 @
-@ RAM: only OWN_OCAL (offsets below; own_start clears it to 0 at every start, which leaves the
-@ gate word SVO_OCAL of save.s at 0, closed). Vendor words are only read: the frequency, level,
+@ RAM: OWN_OCAL (offsets below; own_start clears it to 0 at every start, which leaves the
+@ gate word SVO_OCAL of save.s at 0, closed) and the staging buffer OCAL_STG 0x2001E000..
+@ 0x2001FFDF of own.inc (the staged record of OCAL_WRITE: stored only by h_ocal_write, the
+@ chunks, and ocal_commit, the header; not cleared at a start, see h_ocal_write). Vendor words are only read: the frequency, level,
 @ bias, screen, calibration-run words, the code bytes 0x200011C5 / C6 / C8, the ADC extremes
 @ 0x200011CA..0x200011D9, the user table's short / open entries, the tick 0x20000480; meas.s's
 @ state OWN_MEAS (window number, N, class, K, sums, the acquisition MO_X, noise powers) and
@@ -30,7 +35,17 @@
 @ words, short / open CRC u32 (2.5), 0x20..0x37 zero, revoke word +0x38 (0xFFFFFFFF in force),
 @ CRC-32 +0x3C over bytes 0x00..0x37 then 0x40..length-1 (the commit word, programmed last).
 @ Body: sections {id u16, length u16, body}, ids strictly ascending: 0 META (32), 1 GAIN (6 x
-@ 332), 2 CLIP (64), 3 SETTLE (84), 4 MONITOR (28), 5 BIAS (4); other ids are skipped.
+@ 332), 2 CLIP (64), 3 SETTLE (84), 4 MONITOR (28), 5 BIAS (4), 6 OFFS (5848, revision 8);
+@ other ids are skipped. Id 6 needs id 1 in the same body (the pair rule).
+@ Id 6 OFFS (OWN_CAL_DESIGN.md R8b.6 item 1, R8c.6 item 6): header 64 bytes: u8 K = 15, u8
+@ gauge index 2, u16 0, f32 node amplitudes A[0..14] (counts, strictly decreasing, A[2] = 1141,
+@ A[0] <= 2047.5, A[14] >= 0.5); then per fi 964 bytes: u8 valid (bit 0 fi written, bit 1 bias
+@ 0.5 V allowed, bits 2, 3 zero, bits 4..7 c8 0..3 excluded), u8 mV (bit c5), u8 mI (bit c6), u8
+@ 0; 16 entries of 60 bytes, V c5 0..7 then I c6 0..7: u16 A_lo, u16 A_hi (the amplitude range
+@ of the code the host's run covered, in 1 / 16 count), 14 stored nodes (re i16, im i16): node k
+@ at stored index k for k < 2 and k - 1 for k > 2, node 2 (the gauge, A 1141) is 0 and not
+@ stored; stored index 0..3 in units of 1e-6, 4..13 (A 310 .. 0.605) in 1e-5. re is the
+@ ln-magnitude part, im the phase part (radians).
 @ Frequency index fi: 100, 120, 1000, 10000, 100000, 60 Hz -> 0..5 (word 0x20001144).
 @
 @ Calling convention of every exported function: AAPCS; r0..r3, r12, the flags and s0..s15
@@ -80,7 +95,7 @@
 	.equ	OCS_TKIND,	0x64		@ trace: kind of the change
 	.equ	OCS_TTICK,	0x68		@ trace: tick of the change
 	.equ	OCS_TCNT,	0x6C		@ trace: entries recorded
-	.equ	OCS_GFL,	0x70		@ MEASURE flags bits 0 / 1 of the last publish
+	.equ	OCS_GFL,	0x70		@ MEASURE flags bits 0, 1, 4, 5, 6 of the last publish
 	.equ	OCS_RFL,	0x74		@ raw flags since the last close: bit 0 saturated, bit 1
 						@ overload published
 	.equ	OCS_RST,	0x78		@ 1: a record was loaded, meas_watch restarts the settle
@@ -89,16 +104,26 @@
 	.equ	OCS_MCODES,	0x84		@   codes c5 | c6 << 8 | c8 << 16
 	.equ	OCS_MAV,	0x88		@   A_V (float)
 	.equ	OCS_MAI,	0x8C		@   A_I (float)
-	.equ	OCS_MZN,	0x90		@   |zeta| applied (1.0 when the gain was not applied)
-	.equ	OCS_MNU,	0x94		@   |nu| applied (1.0 likewise)
+	.equ	OCS_MZN,	0x90		@   |zeta g_I| applied, |zeta| without id 6 (1.0 when the
+						@   gain was not applied)
+	.equ	OCS_MNU,	0x94		@   |nu g_V| applied, |nu| without id 6 (1.0 likewise)
 	.equ	OCS_MOK,	0x98		@   1 once a window was published since the start
 	.equ	OCS_MFI,	0x9C		@   its frequency index, 0xFF none
 	.equ	OCS_RAW,	0xA0		@ the OCAL_RAW record, 64 bytes
 	.equ	OCS_TRACE,	0xE0		@ the trace, 32 entries of 16 bytes
-	.equ	OCS_STAGE,	0x2E0		@ the staged record: header 0x40 + body up to 0x9C0
-	.equ	OCS_END,	0xCE0
+	@ revision 8 (id 6 OFFS), set by ocal_load only (0 before every walk):
+	.equ	OCS_OFF,	0x2E0		@ the id-6 body in use, or 0
+	.equ	OCS_OFREQ,	0x2E4		@ bit fi: id-6 valid bit 0 of fi (OCAL_INFO byte 26)
+						@ 0x2E8..0x2FF reserved, 0
+	.equ	OCS_OSN,	0x300		@ 15 f32 s_k = 1000 / A[k] of the id-6 header
+	.equ	OCS_OIR,	0x33C		@ 14 f32 1 / (s_k+1 - s_k)
+	.equ	OCS_OEND,	0x374		@ end of the words ocal_load clears; 0x374..0xCDF unused
+	.equ	OCS_END,	OCS_OEND
 	.if	OCS_END > OCAL_SIZE
 	.error	"ocal.s: the state does not fit O_OCAL"
+	.endif
+	.if	OCS_OIR != OCS_OSN + 60 || OCS_OEND != OCS_OIR + 56
+	.error	"ocal.s: OCS_OSN / OCS_OIR do not hold 15 / 14 words back to back"
 	.endif
 	.if	OCS_KIND != 0x7C || OCS_TMAX != 0x3C
 	.error	"ocal.s: OCS_KIND / OCS_TMAX of own.inc do not match this layout"
@@ -118,8 +143,14 @@
 	.equ	RH_SIZE,	0x40
 	.equ	RH_FMTWORD,	0x00400001	@ format 1, header size 0x40
 	.equ	BODY_MIN,	8
-	.equ	BODY_MAX,	0x9C0		@ staging 0xA00 - header
+	.equ	BODY_MAX,	0x1FA0		@ staging OCAL_STG_SIZE 0x1FE0 - header (R8b.6 item 2)
 	.equ	CHUNK_MAX,	502		@ 512-byte payload - 10 header bytes
+	.if	BODY_MAX != 0x1FA0 || RH_SIZE + BODY_MAX != OCAL_STG_SIZE
+	.error	"ocal.s: BODY_MAX and the staging header do not fill OCAL_STG_SIZE"
+	.endif
+	.if	RH_SIZE + BODY_MAX > OCAL_SLOT
+	.error	"ocal.s: the largest record does not fit a slot"
+	.endif
 
 @ slot classes of ocal_eval
 	.equ	CL_VALID,	1		@ magic, sizes, sequence, CRC
@@ -152,7 +183,45 @@
 	.equ	SID_SETTLE,	3
 	.equ	SID_MON,	4
 	.equ	SID_BIAS,	5
-	.equ	SID_LAST,	5
+	.equ	SID_LAST,	5		@ the ids of the pointer table OCS_PTR (0..5)
+	.equ	SID_OFFS,	6		@ revision 8: the amplitude correction (OCS_OFF)
+	.equ	SID_WALK,	6		@ the highest id the walk and the write check know
+@ OFFS (id 6) layout
+	.equ	OH_KG,		0		@ u8 K, u8 gauge index, u16 0 as one word
+	.equ	OH_KGWORD,	0x0000020F	@ K = 15, gauge index 2, 0
+	.equ	OH_A,		4		@ f32 A[0..14]
+	.equ	OH_SIZE,	64
+	.equ	ON_NODES,	15
+	.equ	ON_GAUGE,	2
+	.equ	F_1141,		0x448EA000	@ 1141.0, the gauge node's amplitude
+	.equ	F_1000,		0x447A0000	@ 1000.0, the numerator of s = 1000 / A
+	.equ	OB_VALID,	0		@ per fi block: u8 valid, mV, mI, 0
+	.equ	OB_MV,		1
+	.equ	OB_MI,		2
+	.equ	OB_PAD,		3
+	.equ	OB_ENT,		4		@ entries: V c5 0..7, then I c6 0..7
+	.equ	OB_SIZE,	964
+	.equ	OE_LO,		0		@ entry: u16 A_lo, u16 A_hi (1 / 16 count)
+	.equ	OE_HI,		2
+	.equ	OE_NODE,	4		@ 14 x (re i16, im i16)
+	.equ	OE_SIZE,	60
+	.equ	OV_BIAS,	1 << 1		@ valid bit 1: bias 0.5 V allowed
+	.equ	OV_XC8,		4		@ valid bit 4 + c8: c8 excluded
+	.equ	OF_IDX,		17		@ entry index of an id-6 error: 17 fi + k (k 0 the four
+						@ bytes, 1 + c V entry c, 9 + c I entry c)
+	.equ	OX_HEAD,	0xFFFA		@ id-6 header rule broken
+	.equ	OX_XMASK,	0xFFFB		@ cross-mask rule broken (write)
+	.equ	OX_PAIR,	0xFFFC		@ id 6 without id 1 (write)
+	.equ	NODE_MAX,	30000		@ |re|, |im| bound of a stored node
+	.equ	F_BIAS05,	0x3F000000	@ 0.5 V: entry 1 of ctl.s tab_bias (entry 0 is 0.0); the
+						@ constants, not tab_bias's address, so that ocal.s names no
+						@ flash address outside the area (check_never_brick A6)
+	.if	OH_SIZE + 6 * OB_SIZE != 5848 || OB_ENT + 16 * OE_SIZE != OB_SIZE
+	.error	"ocal.s: the OFFS layout is not 5848 bytes"
+	.endif
+	.if	OE_NODE + 4 * (ON_NODES - 1) != OE_SIZE || OH_A + 4 * ON_NODES != OH_SIZE
+	.error	"ocal.s: the OFFS entry or header size does not match the node count"
+	.endif
 @ GAIN entry of one frequency (332 bytes)
 	.equ	GE_ZM,		0		@ zeta magnitude mask u32, bit 8 c8 + c6
 	.equ	GE_ZP,		4		@ zeta phase mask u32
@@ -176,7 +245,7 @@
 	.equ	RW_LEVEL,	12
 	.equ	RW_BIAS,	16
 	.equ	RW_N,		20
-	.equ	RW_CLS,		22
+	.equ	RW_CLS,		22		@ bit 0 the class, bit 1 (revision 8) the reference is I
 	.equ	RW_FL,		23
 	.equ	RW_ZR,		24
 	.equ	RW_ZI,		28
@@ -214,6 +283,7 @@
 	.equ	OM_N,		0x3C		@ accepted acquisitions of the window
 	.equ	OM_K,		0x54		@ K of the window (float)
 	.equ	OM_SUM,		0x6C		@ sum V'r, V'i, I'r, I'i
+	.equ	OM_REF,		0x48		@ reference channel of the window: 0 V, 8 I
 	.equ	OM_X,		0xD4		@ the acquisition: Vr, Vi, Ir, Ii
 	.equ	OM_SIG,		0xEC		@ noise power of V and I
 
@@ -262,9 +332,13 @@ ocal_def_settle:
 @ ocal_def_bias - BIAS default: the S4.4 constant BIAS_LIM of meas.s (4 counts), pad 0
 ocal_def_bias:
 	.short	4, 0
-@ ocal_lens - the body length of each known id 0..5
+@ ocal_lens - the body length of each known id 0..6 (6: OFFS, revision 8)
 ocal_lens:
-	.short	32, 1992, 64, 84, 28, 4
+	.short	32, 1992, 64, 84, 28, 4, 5848
+	.p2align 2
+@ ocal_zero - the gauge node's stored value (re 0, im 0) for the lookup of ocal_dlook
+ocal_zero:
+	.word	0
 
 	.section .text.own.ocal,"ax",%progbits
 	.p2align 2
@@ -520,10 +594,10 @@ ocal_nextseq:
 @ ============================================================================
 
 @ ----------------------------------------------------------------------------
-@ ocal_walk - r0 = record base, r1 = record length L, r2 = table of 6 words (cleared by the
+@ ocal_walk - r0 = record base, r1 = record length L, r2 = table of 7 words (cleared by the
 @   caller). Step 4 of the load: from o = 0x40 while o + 4 <= L: id and length s; stop with
 @   OF_SECT when s is not a multiple of 4, o + 4 + s > L, or id is not above the previous id;
-@   a known id (0..5) with exactly its length: table[id] = base + o + 4; a known id with another
+@   a known id (0..6, SID_WALK) with exactly its length: table[id] = base + o + 4; a known id with another
 @   length: ignored, OF_SECT and its rejected bit; any id below 8 sets its present bit; then
 @   o += 4 + s. Every pointer lies in [base + 0x44, base + L). Reads only [base + 0x40,
 @   base + L). Returns r0 = OF_SECT or 0, r1 = present bits, r2 = rejected bits. Changes r3,
@@ -561,8 +635,8 @@ ocal_walk:
 	movs	r3, #1
 	lsls	r3, r3, r1
 	orr	r9, r9, r3		@ present
-	cmp	r1, #SID_LAST
-	bhi	.Lwk_skip		@ ids 6, 7: not known to this firmware
+	cmp	r1, #SID_WALK
+	bhi	.Lwk_skip		@ id 7: not known to this firmware
 	ldr	r3, =ocal_lens
 	ldrh	r3, [r3, r1, lsl #1]
 	cmp	r2, r3
@@ -594,18 +668,32 @@ ocal_walk:
 @   ocal_validate_section (a failing one keeps its default, OF_SECT and its rejected bit), then
 @   T_max (the largest SETTLE value in use, at least 26, the largest default), the GAIN and
 @   MONITOR frequency bits, the flags. With no active record every pointer is its default.
-@   Reads flash, writes only OWN_OCAL words 0x00..0x0C and 0x1C..0x47 (the OCAL_LEVEL words
-@   0x10..0x18, the lock, the transfer, the trace, the raw record and the snapshot are kept). Nothing is erased or programmed.
+@   Revision 8: OCS_OFF .. OCS_OIR (0x2E0..0x373) are 0 first, on every path; an id-6 section
+@   of the walk is used only when it passes ocal_validate_section, the GAIN section is in use
+@   (the pair rule) and ocal_xmask holds: then OCS_OFF = its body and ocal_onodes sets
+@   OCS_OFREQ, OCS_OSN, OCS_OIR; else its rejected bit 6 and OF_SECT (id 1 still applies).
+@   Reads flash, writes only OWN_OCAL words 0x00..0x0C, 0x1C..0x47 and 0x2E0..0x373 (the
+@   OCAL_LEVEL words 0x10..0x18, the lock, the transfer, the trace, the raw record and the
+@   snapshot are kept). Nothing is erased or programmed.
 @ ----------------------------------------------------------------------------
 	.global	ocal_load
 	.thumb_func
 	.type	ocal_load, %function
 ocal_load:
 	push	{r4, r5, r6, r7, r8, r9, r10, lr}
-	sub	sp, #56			@ scan table at sp + 0 (32), walk table at sp + 32 (24)
+	sub	sp, #64			@ scan table at sp + 0 (32), walk table at sp + 32 (7 words,
+					@ ids 0..6), 4 bytes pad
 	mov	r0, sp
 	bl	ocal_scan
 	ldr	r4, =OWN_OCAL
+	@ the id-6 words 0x2E0..0x373 to 0: no stale pointer after a rollback or with no record
+	add	r1, r4, #OCS_OFF
+	movs	r2, #(OCS_OEND - OCS_OFF) / 4
+	movs	r0, #0
+.Lld_oclr:
+	str	r0, [r1], #4
+	subs	r2, r2, #1
+	bne	.Lld_oclr
 	mov	r0, sp
 	bl	ocal_pick
 	mov	r5, r0			@ r5 = active slot or 0xFF
@@ -629,7 +717,7 @@ ocal_load:
 	cmp	r2, #CL_VALID
 	it	eq
 	orreq	r6, r6, #OF_UID
-	@ every pointer to its default; walk table (sp + 32 .. sp + 55) cleared
+	@ every pointer to its default; walk table (sp + 32 .. sp + 59) cleared
 	ldr	r1, =ocal_defaults
 	add	r2, r4, #OCS_PTR
 	movs	r3, #6
@@ -645,6 +733,7 @@ ocal_load:
 	str	r0, [sp, #44]
 	str	r0, [sp, #48]
 	str	r0, [sp, #52]
+	str	r0, [sp, #56]		@ walk word 6 (id 6 OFFS)
 	str	r0, [r4, #OCS_PRES]
 	str	r0, [r4, #OCS_REJ]
 	str	r5, [r4, #OCS_ACT]
@@ -713,7 +802,31 @@ ocal_load:
 .Lld_nxt:
 	adds	r9, r9, #1
 	cmp	r9, #SID_LAST
-	bls	.Lld_chk
+	bls	.Lld_chk		@ ids 0..5 only: the stores stay inside OCS_PTR
+	@ id 6 OFFS (revision 8): its value rules, the pair rule (GAIN in use), the cross masks
+	ldr	r8, [sp, #32 + 4 * SID_OFFS]	@ r8 = recorded OFFS body or 0
+	cmp	r8, #0
+	beq	.Lld_odone
+	movs	r0, #SID_OFFS
+	mov	r1, r8
+	bl	ocal_validate_section
+	cmp	r0, #0
+	bne	.Lld_orej
+	ldr	r1, [r4, #OCS_GAIN]
+	cmp	r1, #0
+	beq	.Lld_orej		@ id 6 without a valid id 1
+	mov	r0, r8
+	bl	ocal_xmask
+	cmp	r0, #0
+	bne	.Lld_orej
+	str	r8, [r4, #OCS_OFF]
+	mov	r0, r8
+	bl	ocal_onodes		@ OCS_OFREQ, OCS_OSN, OCS_OIR
+	b	.Lld_odone
+.Lld_orej:
+	orr	r10, r10, #1 << SID_OFFS
+	orr	r6, r6, #OF_SECT	@ OCS_OFF stays 0
+.Lld_odone:
 	str	r10, [r4, #OCS_REJ]
 .Lld_tail:
 	str	r6, [r4, #OCS_FLAGS]
@@ -762,8 +875,62 @@ ocal_load:
 	and	r0, r0, #0x3F		@ the validated mask: bits 0..5
 .Lld_mdone:
 	str	r0, [r4, #OCS_MFREQ]
-	add	sp, #56
+	add	sp, #64
 	pop	{r4, r5, r6, r7, r8, r9, r10, pc}
+
+@ ----------------------------------------------------------------------------
+@ ocal_onodes - r0 = an id-6 body that passed ocal_validate_section. OCS_OFREQ = bit fi for
+@   every fi whose valid byte has bit 0; OCS_OSN[k] = 1000 / A[k] (k 0..14, one vdiv each),
+@   OCS_OIR[k] = 1 / (OCS_OSN[k + 1] - OCS_OSN[k]) (k 0..13). 0.5 <= A <= 2047.5 makes every
+@   s_k finite and positive; A strictly decreasing alone does not make s strictly increasing
+@   (adjacent A one ulp apart can round to one s), so ocal_vs_offs computes the same s_k with
+@   the same vdiv and refuses a body where s_k+1 <= s_k: no difference here is 0. Writes only
+@   those OWN_OCAL words. Changes r1..r3, r12, s0..s3.
+@ ----------------------------------------------------------------------------
+	.thumb_func
+	.type	ocal_onodes, %function
+ocal_onodes:
+	movs	r2, #0			@ r2 = OCS_OFREQ bits
+	movs	r3, #0			@ r3 = fi
+	add	r12, r0, #OH_SIZE	@ r12 = the block of fi
+.Lon_fi:
+	ldrb	r1, [r12, #OB_VALID]
+	and	r1, r1, #1		@ valid bit 0: fi written
+	lsls	r1, r1, r3
+	orrs	r2, r2, r1
+	addw	r12, r12, #OB_SIZE
+	adds	r3, r3, #1
+	cmp	r3, #NFREQ
+	blo	.Lon_fi
+	ldr	r1, =OWN_OCAL
+	str	r2, [r1, #OCS_OFREQ]
+	vldr	s1, .Lon_k1000
+	add	r2, r0, #OH_A		@ r2 = A[0]
+	add	r3, r1, #OCS_OSN	@ r3 = s_0
+	movs	r12, #ON_NODES
+.Lon_s:
+	vldmia	r2!, {s0}
+	vdiv.f32	s0, s1, s0	@ s_k = 1000 / A[k]
+	vstmia	r3!, {s0}
+	subs	r12, r12, #1
+	bne	.Lon_s
+	add	r2, r1, #OCS_OSN	@ r2 = s_0
+	add	r3, r1, #OCS_OIR	@ r3 = OIR[0]
+	movs	r12, #ON_NODES - 1
+	vmov.f32	s3, #1.0
+.Lon_i:
+	vldr	s0, [r2]
+	vldr	s1, [r2, #4]
+	vsub.f32	s2, s1, s0	@ s_k+1 - s_k
+	vdiv.f32	s2, s3, s2
+	vstmia	r3!, {s2}
+	adds	r2, r2, #4
+	subs	r12, r12, #1
+	bne	.Lon_i
+	bx	lr
+	.p2align 2
+.Lon_k1000:
+	.word	0x447A0000		@ 1000.0
 
 	.ltorg
 
@@ -819,7 +986,8 @@ ocal_factor_ok:
 @   that section. Returns r0 = 0 when the body passes (META and unknown ids always), else r0 = 1
 @   and r1 = the entry index: GAIN 41 fi + k (k 0..31 zeta[k], 32..39 nu[k - 32], 40 the pad
 @   halfword), CLIP 8 channel + code, SETTLE 6 kind + fi, MONITOR fi (6: mask bits above 5),
-@   BIAS 0 the limit, 1 the pad. Changes r2, r3, r12, s0..s4.
+@   BIAS 0 the limit, 1 the pad, OFFS 0xFFFA the header or 17 fi + k (ocal_vs_offs).
+@   Changes r2, r3, r12, s0..s4.
 @ ----------------------------------------------------------------------------
 	.global	ocal_validate_section
 	.thumb_func
@@ -827,6 +995,8 @@ ocal_factor_ok:
 ocal_validate_section:
 	push	{r4, r5, r6, r7, r8, lr}
 	mov	r4, r1			@ r4 = body
+	cmp	r0, #SID_OFFS
+	beq	.Lvs_offs
 	cmp	r0, #SID_GAIN
 	beq	.Lvs_gain
 	cmp	r0, #SID_CLIP
@@ -838,6 +1008,12 @@ ocal_validate_section:
 	cmp	r0, #SID_BIAS
 	beq	.Lvs_bias
 	b	.Lvs_ok			@ META, unknown ids: no value rule
+.Lvs_offs:
+	mov	r0, r4
+	bl	ocal_vs_offs		@ r0 = 0 passes, else r1 = the index
+	cmp	r0, #0
+	bne	.Lvs_bad
+	b	.Lvs_ok
 .Lvs_gain:
 	movs	r5, #0			@ r5 = fi
 .Lvg_fi:
@@ -973,9 +1149,201 @@ ocal_validate_section:
 	pop	{r4, r5, r6, r7, r8, pc}
 
 @ ----------------------------------------------------------------------------
-@ ocal_validate - r0 = staged body, r1 = its length (8..0x9C0, multiple of 4). The value rules for a
+@ ocal_vs_offs - r0 = an OFFS (id 6) body of 5848 bytes. The value rules of R8b.6 item 2 (with
+@   R8.4 item 3): header word K = 15, gauge index 2, u16 0; A[2] the bits of 1141.0; A[0] <=
+@   2047.5; A[k] > A[k + 1] for k 0..13; A[14] >= 0.5; 1000 / A[k] < 1000 / A[k + 1] in
+@   float32 for k 0..13 (the s of ocal_onodes, same vdiv) (all index 0xFFFA). Per fi (index 17 fi):
+@   pad byte 0, valid bits 2, 3 clear, without valid bit 0 neither bit 1 nor a mask bit. Per
+@   entry e 0..15 (V c5 = e, I c6 = e - 8; index 17 fi + 1 + e): with its mask bit
+@   A_lo < A_hi, 16 A[14] <= A_lo and A_hi <= 16 A[0] (compared as A_lo / 16, A_hi / 16, exact),
+@   every one of the 28 node halfwords within -30000..30000; without its mask bit all 60 bytes 0.
+@   Every float compare rejects an unordered result (blt / ble with the operands in the reject
+@   order, R6.0.3 item 2). Returns r0 = 0 when it passes, else r0 = 1 and r1 = the index.
+@   Changes r2, r3, r12, s0..s4.
+@ ----------------------------------------------------------------------------
+	.thumb_func
+	.type	ocal_vs_offs, %function
+ocal_vs_offs:
+	push	{r4, r5, r6, r7, r8, r9, r10, lr}
+	mov	r4, r0			@ r4 = body
+	movw	r1, #OX_HEAD		@ index of a header fault
+	ldr	r0, [r4, #OH_KG]
+	movw	r2, #OH_KGWORD
+	cmp	r0, r2
+	bne	.Lvo_bad		@ K, gauge index or the halfword
+	ldr	r0, [r4, #OH_A + 4 * ON_GAUGE]
+	ldr	r2, =F_1141
+	cmp	r0, r2
+	bne	.Lvo_bad		@ A[2] is not 1141.0
+	vldr	s0, [r4, #OH_A]		@ A[0]
+	vldr	s1, .Lvo_amax
+	vcmpe.f32	s1, s0
+	vmrs	APSR_nzcv, fpscr
+	blt	.Lvo_bad		@ 2047.5 < A[0], or A[0] NaN
+	add	r2, r4, #OH_A
+	movs	r3, #ON_NODES - 1
+.Lvo_dec:
+	vldr	s0, [r2]		@ A[k]
+	vldr	s1, [r2, #4]		@ A[k + 1]
+	vcmpe.f32	s0, s1
+	vmrs	APSR_nzcv, fpscr
+	ble	.Lvo_bad		@ A[k] <= A[k + 1], or unordered
+	adds	r2, r2, #4
+	subs	r3, r3, #1
+	bne	.Lvo_dec
+	vmov.f32	s2, #0.5
+	vcmpe.f32	s1, s2
+	vmrs	APSR_nzcv, fpscr
+	blt	.Lvo_bad		@ A[14] < 0.5
+	@ s_k = 1000 / A[k] with the vdiv ocal_onodes uses: every s_k strictly below s_k+1, so
+	@ that no difference ocal_onodes inverts is 0 (adjacent A one ulp apart can round to one s)
+	ldr	r0, =F_1000
+	vmov	s4, r0			@ s4 = 1000.0
+	add	r2, r4, #OH_A
+	movs	r3, #ON_NODES - 1
+	vldr	s0, [r2]
+	vdiv.f32	s2, s4, s0	@ s2 = s_0
+.Lvo_sinc:
+	vldr	s0, [r2, #4]		@ A[k + 1]
+	vdiv.f32	s3, s4, s0	@ s3 = s_k+1
+	vcmpe.f32	s3, s2
+	vmrs	APSR_nzcv, fpscr
+	ble	.Lvo_bad		@ s_k+1 <= s_k, or unordered
+	vmov.f32	s2, s3
+	adds	r2, r2, #4
+	subs	r3, r3, #1
+	bne	.Lvo_sinc
+	vmov.f32	s2, #16.0
+	vmul.f32	s3, s1, s2	@ s3 = 16 A[14] (exact: a power of 2)
+	vldr	s0, [r4, #OH_A]
+	vmul.f32	s4, s0, s2	@ s4 = 16 A[0]
+	movs	r5, #0			@ r5 = fi
+	add	r6, r4, #OH_SIZE	@ r6 = the block of fi
+.Lvo_fi:
+	movs	r1, #OF_IDX
+	mul	r7, r5, r1		@ r7 = 17 fi
+	mov	r1, r7			@ k = 0: the four bytes
+	ldrb	r0, [r6, #OB_VALID]
+	ldrb	r8, [r6, #OB_MV]
+	ldrb	r9, [r6, #OB_MI]
+	ldrb	r2, [r6, #OB_PAD]
+	cmp	r2, #0
+	bne	.Lvo_bad		@ the pad byte
+	tst	r0, #0x0C
+	bne	.Lvo_bad		@ valid bits 2, 3
+	tst	r0, #1
+	bne	.Lvo_on
+	tst	r0, #OV_BIAS
+	bne	.Lvo_bad		@ bit 1 without bit 0
+	orrs	r2, r8, r9
+	bne	.Lvo_bad		@ a mask bit without bit 0
+.Lvo_on:
+	orr	r8, r8, r9, lsl #8	@ r8 = the mask of entry e at bit e
+	movs	r9, #0			@ r9 = e
+	add	r10, r6, #OB_ENT	@ r10 = entry e
+.Lvo_ent:
+	adds	r1, r7, #1
+	add	r1, r1, r9		@ index 17 fi + 1 + e
+	lsr	r0, r8, r9
+	tst	r0, #1
+	beq	.Lvo_zero
+	ldrh	r0, [r10, #OE_LO]
+	ldrh	r2, [r10, #OE_HI]
+	cmp	r0, r2
+	bhs	.Lvo_bad		@ A_lo >= A_hi
+	vmov	s0, r0
+	vcvt.f32.u32	s0, s0
+	vcmpe.f32	s0, s3
+	vmrs	APSR_nzcv, fpscr
+	blt	.Lvo_bad		@ A_lo < 16 A[14]
+	vmov	s0, r2
+	vcvt.f32.u32	s0, s0
+	vcmpe.f32	s4, s0
+	vmrs	APSR_nzcv, fpscr
+	blt	.Lvo_bad		@ 16 A[0] < A_hi
+	movw	r12, #NODE_MAX
+	add	r2, r10, #OE_NODE
+	movs	r3, #2 * (ON_NODES - 1)
+.Lvo_node:
+	ldrsh	r0, [r2], #2
+	cmp	r0, r12
+	bgt	.Lvo_bad		@ above 30000
+	cmn	r0, r12
+	blt	.Lvo_bad		@ below -30000
+	subs	r3, r3, #1
+	bne	.Lvo_node
+	b	.Lvo_next
+.Lvo_zero:
+	mov	r2, r10
+	movs	r3, #OE_SIZE / 4
+.Lvo_z:
+	ldr	r0, [r2], #4
+	cmp	r0, #0
+	bne	.Lvo_bad		@ an entry without its mask bit is all 0
+	subs	r3, r3, #1
+	bne	.Lvo_z
+.Lvo_next:
+	add	r10, r10, #OE_SIZE
+	adds	r9, r9, #1
+	cmp	r9, #16
+	blo	.Lvo_ent
+	addw	r6, r6, #OB_SIZE
+	adds	r5, r5, #1
+	cmp	r5, #NFREQ
+	blo	.Lvo_fi
+	movs	r0, #0
+	pop	{r4, r5, r6, r7, r8, r9, r10, pc}
+.Lvo_bad:
+	movs	r0, #1
+	pop	{r4, r5, r6, r7, r8, r9, r10, pc}
+	.p2align 2
+.Lvo_amax:
+	.word	0x44FFF000		@ 2047.5
+
+@ ----------------------------------------------------------------------------
+@ ocal_xmask - r0 = an OFFS body, r1 = a GAIN body, both passed their value rules. The
+@   cross-mask rule (R8.4 item 2): for every fi, every mV bit c5 needs both nu bits of c5 in
+@   GAIN at fi, and every mI bit c6 needs some c8 0..3 whose zeta[c8][c6] has both bits.
+@   Returns r0 = 0 when it holds, else 1. Changes r1..r3, r12.
+@ ----------------------------------------------------------------------------
+	.thumb_func
+	.type	ocal_xmask, %function
+ocal_xmask:
+	push	{r4, lr}
+	add	r0, r0, #OH_SIZE	@ r0 = the OFFS block of fi
+	movs	r2, #NFREQ
+.Lxm_fi:
+	ldr	r3, [r1, #GE_ZM]
+	ldr	r12, [r1, #GE_ZP]
+	and	r3, r3, r12		@ zeta cells with both bits, bit 8 c8 + c6
+	orr	r3, r3, r3, lsr #16
+	orr	r3, r3, r3, lsr #8
+	and	r3, r3, #0xFF		@ bit c6: some c8 has the cell
+	ldrb	r12, [r0, #OB_MI]
+	bics	r12, r12, r3
+	bne	.Lxm_no			@ an mI bit without a zeta cell
+	ldrb	r3, [r1, #GE_NM]
+	ldrb	r12, [r1, #GE_NP]
+	and	r3, r3, r12		@ nu with both bits, bit c5
+	ldrb	r4, [r0, #OB_MV]
+	bics	r4, r4, r3
+	bne	.Lxm_no			@ an mV bit without its nu
+	addw	r0, r0, #OB_SIZE
+	add	r1, r1, #GE_SIZE
+	subs	r2, r2, #1
+	bne	.Lxm_fi
+	movs	r0, #0
+	pop	{r4, pc}
+.Lxm_no:
+	movs	r0, #1
+	pop	{r4, pc}
+
+@ ----------------------------------------------------------------------------
+@ ocal_validate - r0 = staged body, r1 = its length (8..0x1FA0, multiple of 4). The value rules for a
 @   write: the sections cover the body exactly, ids strictly ascending, each length a multiple
-@   of 4, a known id with exactly its length, then the value rules of every known section.
+@   of 4, a known id (0..6) with exactly its length, then the value rules of every known
+@   section; after the walk (revision 8) the pair rule (an id-6 section needs an id-1 section:
+@   id 6, index 0xFFFC) and the cross-mask rule of ocal_xmask (id 6, index 0xFFFB).
 @   Returns r0 = 0 when it passes; else r0 = 1, r1 = section id (0xFF: a header that crosses
 @   the end), r2 = entry index (0xFFFF for a structure fault, else as ocal_validate_section).
 @   Changes r3, r12, s0..s4.
@@ -984,14 +1352,16 @@ ocal_validate_section:
 	.thumb_func
 	.type	ocal_validate, %function
 ocal_validate:
-	push	{r4, r5, r6, r7, r8, lr}
+	push	{r4, r5, r6, r7, r8, r9, r10, lr}
 	mov	r4, r0			@ r4 = body
 	mov	r5, r1			@ r5 = length
 	movs	r6, #0			@ r6 = o
 	mvn	r7, #0			@ r7 = previous id
+	movs	r9, #0			@ r9 = the GAIN body, 0 none
+	movs	r10, #0			@ r10 = the OFFS body, 0 none
 .Lva_next:
 	cmp	r6, r5
-	bhs	.Lva_ok			@ every byte covered
+	bhs	.Lva_walked		@ every byte covered
 	movs	r1, #0xFF
 	adds	r0, r6, #4
 	cmp	r0, r5
@@ -1007,7 +1377,7 @@ ocal_validate:
 	cmp	r1, r7
 	ble	.Lva_struct		@ not strictly ascending
 	mov	r7, r1
-	cmp	r1, #SID_LAST
+	cmp	r1, #SID_WALK
 	bhi	.Lva_skip		@ unknown id: kept as it is
 	ldr	r3, =ocal_lens
 	ldrh	r3, [r3, r1, lsl #1]
@@ -1015,7 +1385,13 @@ ocal_validate:
 	bne	.Lva_struct
 	mov	r0, r1
 	add	r1, r4, r6
-	adds	r1, r1, #4
+	adds	r1, r1, #4		@ r1 = the section body
+	cmp	r0, #SID_GAIN
+	it	eq
+	moveq	r9, r1
+	cmp	r0, #SID_OFFS
+	it	eq
+	moveq	r10, r1
 	bl	ocal_validate_section
 	cmp	r0, #0
 	bne	.Lva_value
@@ -1023,6 +1399,21 @@ ocal_validate:
 	add	r6, r6, r8
 	adds	r6, r6, #4
 	b	.Lva_next
+.Lva_walked:
+	cmp	r10, #0
+	beq	.Lva_ok			@ no OFFS section
+	movs	r1, #SID_OFFS
+	movw	r2, #OX_PAIR
+	cmp	r9, #0
+	beq	.Lva_bad		@ id 6 without id 1
+	mov	r0, r10
+	mov	r1, r9
+	bl	ocal_xmask
+	movs	r1, #SID_OFFS
+	movw	r2, #OX_XMASK
+	cmp	r0, #0
+	bne	.Lva_bad		@ a mask bit of id 6 without its id-1 bits
+	b	.Lva_ok
 .Lva_value:
 	mov	r2, r1			@ the entry index
 	and	r1, r7, #0xFF		@ the section id
@@ -1032,10 +1423,10 @@ ocal_validate:
 	movw	r2, #0xFFFF
 .Lva_bad:
 	movs	r0, #1
-	pop	{r4, r5, r6, r7, r8, pc}
+	pop	{r4, r5, r6, r7, r8, r9, r10, pc}
 .Lva_ok:
 	movs	r0, #0
-	pop	{r4, r5, r6, r7, r8, pc}
+	pop	{r4, r5, r6, r7, r8, r9, r10, pc}
 
 @ ----------------------------------------------------------------------------
 @ ocal_find - r0 = a body that passed ocal_validate, r1 = its length, r2 = id -> r0 = the
@@ -1166,7 +1557,12 @@ ocal_flags:
 @ ----------------------------------------------------------------------------
 @ ocal_meas_flags - r0 = MEASURE byte 65: bit 0 the gain was applied at the last
 @   publish, bit 1 GAIN present for its frequency but not applied at its cell, bit 2 lock
-@   active, bit 3 OF_RETAKE. Changes r1..r3, r12.
+@   active, bit 3 OF_RETAKE; revision 8 (OCS_GFL bits 4..6 of the last publish, ocal_gain):
+@   bit 4 the amplitude correction of id 6 applied, bit 5 id 6 covers the frequency but not
+@   this reading (zeta nu with the reference term, no amplitude correction), bit 6 the class
+@   of the published window (1 resolved), set only where the gain is applied at the cell and
+@   id 6 covers the frequency (ocal_offs runs only after the GAIN masks passed; elsewhere
+@   bits 4..6 are 0). Changes r1..r3, r12.
 @ ----------------------------------------------------------------------------
 	.global	ocal_meas_flags
 	.thumb_func
@@ -1177,7 +1573,7 @@ ocal_meas_flags:
 	bl	ocal_retake
 	lsls	r0, r0, #3		@ bit 3
 	ldr	r1, [r4, #OCS_GFL]
-	and	r1, r1, #3
+	and	r1, r1, #0x73		@ bits 0, 1, 4, 5, 6
 	orrs	r0, r0, r1
 	ldr	r1, [r4, #OCS_LOCK]
 	cmp	r1, #0
@@ -1336,8 +1732,13 @@ ocal_gain_on:
 @   codes 0x200011C8 / C6 / C5 has its zeta magnitude and phase bits and its nu magnitude and
 @   phase bits: s0 / s1 = zeta nu (complex product), the snapshot's |zeta| / |nu| set, flags
 @   bit 0 (applied), r0 = 1. GAIN present for fi but not this cell: flags bit 1, r0 = 0.
-@   Otherwise flags 0, r0 = 0. Changes r1..r3, r12, s0..s3, s8..s11; keeps s4..s7 (meas.s
-@   holds the quotient there).
+@   Otherwise flags 0, r0 = 0. Revision 8: with the gain applied and an id-6 section in use
+@   that covers fi (OCS_OFF, OCS_OFREQ bit fi), ocal_offs: s0 / s1 = (zeta g_I)(nu g_V) with
+@   flags bit 4, or zeta nu with flags bit 5 when a test of the reading fails, in both cases
+@   times the reference-channel term, and flags bit 6 = the window's class; OCS_MZN / OCS_MNU
+@   then |zeta g_I| / |nu g_V| (bit 4). Without id 6 for fi every result is the one above,
+@   bit-identical, bits 4..6 clear. Changes r1..r3, r12, s0..s3, s8..s15; keeps s4..s7
+@   (meas.s holds the quotient there) and s16..s31.
 @ ----------------------------------------------------------------------------
 	.global	ocal_gain
 	.thumb_func
@@ -1361,7 +1762,8 @@ ocal_gain:
 	str	r0, [r4, #OCS_MOK]
 	bl	ocal_freq_index
 	str	r0, [r4, #OCS_MFI]
-	movs	r5, #0			@ r5 = flags bits 0 / 1
+	mov	r6, r0			@ r6 = fi
+	movs	r5, #0			@ r5 = flags bits 0 / 1 (4..6: ocal_offs)
 	cmp	r0, #NFREQ
 	bhs	.Lgn_out		@ F8: no gain outside the list
 	ldr	r1, [r4, #OCS_GAIN]
@@ -1415,13 +1817,360 @@ ocal_gain:
 	vmls.f32	s10, s1, s3	@ Re zeta nu
 	vmul.f32	s11, s0, s3
 	vmla.f32	s11, s1, s2	@ Im zeta nu
+	movs	r5, #1			@ applied
+	ldr	r0, [r4, #OCS_OFF]
+	cmp	r0, #0
+	beq	.Lgn_f			@ no id 6 in use: zeta nu as before revision 8
+	ldr	r1, [r4, #OCS_OFREQ]
+	lsrs	r1, r1, r6
+	tst	r1, #1
+	beq	.Lgn_f			@ id 6 does not cover fi
+	mov	r1, r6
+	bl	ocal_offs		@ s10 / s11 = F, r0 = flags bits 4..6
+	orrs	r5, r5, r0
+.Lgn_f:
 	vmov.f32	s0, s10
 	vmov.f32	s1, s11
-	movs	r5, #1			@ applied
 .Lgn_out:
 	str	r5, [r4, #OCS_GFL]
 	and	r0, r5, #1
 	pop	{r4, r5, r6, pc}
+
+@ ----------------------------------------------------------------------------
+@ ocal_offs - the amplitude correction of id 6 (OWN_CAL_DESIGN.md R8.5 item 3 with R8b.6
+@   item 3, R8c.4, R8c.6 items 5, 6) for the window of the raw record OCS_RAW, called by
+@   ocal_gain with the gain applied: r0 = the OFFS body in use, r1 = fi (OCS_OFREQ bit fi set),
+@   s0 / s1 = zeta, s2 / s3 = nu, s10 / s11 = zeta nu. The tests, in this order; the first that
+@   fails leaves F = zeta nu and flags bit 5:
+@     1. the bias word V_BIAS is 0.0 (tab_bias entry 0), or 0.5 (entry 1) with valid bit 1;
+@     2. valid bit 4 + c8 clear (c8 not excluded);
+@     3. mV bit c5 and mI bit c6 set;
+@     4. A_lo / 16 <= A_V <= A_hi / 16 of the V entry c5 and the same for A_I with the I entry
+@        c6 (RW_AV / RW_AI; unordered compares fail, so N = 0 (NaN) fails here, before any vdiv).
+@   All pass: d_V = ocal_dlook(V entry, A_V), g_V = ocal_cexp(-d_V), nu g_V; then d_I, g_I =
+@   ocal_cexp(+d_I), zeta g_I; OCS_MZN = |zeta g_I|, OCS_MNU = |nu g_V|; F = (zeta g_I)(nu g_V);
+@   flags bit 4. Then, on both paths, the reference term of R8c.4 item 2: the reference
+@   channel (RW_CLS bit 1: I, else V) with its A_ref and sigma_ref^2 (RW_AI / RW_SI or RW_AV /
+@   RW_SV), s_ref = 1000 / A_ref, b = ((sigma_ref^2 s_ref) s_ref) x 1.5625e-8 (1e-6 / 64),
+@   F times (1 + b) with I the reference, (1 - b) with V; only when b <= 1 / 16, i.e. the
+@   reference's S/N 8 A / sigma of meas.s is at least 4 (a choice of this code, not of the
+@   design: the term is a first-order one and 1 - b must stay positive; NaN or infinite b
+@   gets no term). Flags bit 6 = RW_CLS bit 0 (the window's class). Every complex product is
+@   re = ar br - ai bi, im = ar bi + ai br, each product rounded, then the sum.
+@   Returns r0 = flags bits 4..6, s10 / s11 = F. Changes r1..r3, r12, s0..s3, s8..s15.
+@ ----------------------------------------------------------------------------
+	.thumb_func
+	.type	ocal_offs, %function
+ocal_offs:
+	push	{r4, r5, r6, r7, r8, lr}
+	ldr	r4, =OWN_OCAL
+	movw	r2, #OB_SIZE
+	mla	r5, r1, r2, r0
+	add	r5, r5, #OH_SIZE	@ r5 = the block of fi
+	ldrb	r6, [r5, #OB_VALID]	@ r6 = valid byte
+	ldr	r7, [r4, #OCS_RAW + RW_C5]	@ r7 = c5 | c6 << 8 | c8 << 16 | lock << 24
+	movs	r8, #0x20		@ r8 = result: bit 5 until every test passes
+	@ 1. bias
+	ldr	r0, =V_BIAS
+	ldr	r0, [r0]
+	cmp	r0, #0
+	beq	.Lof_c8			@ 0.0 V
+	cmp	r0, #F_BIAS05
+	bne	.Lof_ref		@ neither entry of tab_bias
+	tst	r6, #OV_BIAS
+	beq	.Lof_ref		@ 0.5 V not allowed
+.Lof_c8:
+	@ 2. c8 not excluded
+	ubfx	r0, r7, #16, #8		@ c8
+	adds	r0, r0, #OV_XC8
+	lsr	r1, r6, r0
+	tst	r1, #1
+	bne	.Lof_ref
+	@ 3. both mask bits
+	uxtb	r0, r7			@ c5
+	ldrb	r1, [r5, #OB_MV]
+	lsrs	r1, r1, r0
+	tst	r1, #1
+	beq	.Lof_ref
+	ubfx	r2, r7, #8, #8		@ c6
+	ldrb	r1, [r5, #OB_MI]
+	lsrs	r1, r1, r2
+	tst	r1, #1
+	beq	.Lof_ref
+	movs	r3, #OE_SIZE
+	adds	r1, r5, #OB_ENT
+	mla	r7, r0, r3, r1		@ r7 = V entry c5
+	adds	r2, r2, #8
+	mla	r6, r2, r3, r1		@ r6 = I entry c6
+	@ 4. the extents (A_lo, A_hi as u16 fixed point with 4 fraction bits: exact)
+	vldr	s12, [r4, #OCS_RAW + RW_AV]
+	vldr	s13, [r7, #OE_LO]	@ low halfword A_lo
+	vcvt.f32.u16	s13, s13, #4	@ A_lo / 16
+	vcmpe.f32	s12, s13
+	vmrs	APSR_nzcv, fpscr
+	blt	.Lof_ref		@ A_V < A_lo / 16, or NaN
+	ldrh	r0, [r7, #OE_HI]
+	vmov	s13, r0
+	vcvt.f32.u16	s13, s13, #4	@ A_hi / 16
+	vcmpe.f32	s13, s12
+	vmrs	APSR_nzcv, fpscr
+	blt	.Lof_ref		@ A_hi / 16 < A_V
+	vldr	s14, [r4, #OCS_RAW + RW_AI]
+	vldr	s13, [r6, #OE_LO]
+	vcvt.f32.u16	s13, s13, #4
+	vcmpe.f32	s14, s13
+	vmrs	APSR_nzcv, fpscr
+	blt	.Lof_ref		@ A_I < A_lo / 16, or NaN
+	ldrh	r0, [r6, #OE_HI]
+	vmov	s13, r0
+	vcvt.f32.u16	s13, s13, #4
+	vcmpe.f32	s13, s14
+	vmrs	APSR_nzcv, fpscr
+	blt	.Lof_ref		@ A_hi / 16 < A_I
+	@ the correction: zeta to s8 / s9, nu to s10 / s11
+	vmov.f32	s8, s0
+	vmov.f32	s9, s1
+	vmov.f32	s10, s2
+	vmov.f32	s11, s3
+	@ V: g_V = exp(-d_V), nu g_V into s10 / s11
+	mov	r0, r7
+	vmov.f32	s0, s12		@ A_V
+	bl	ocal_dlook		@ s0 / s1 = d_V
+	vneg.f32	s0, s0
+	vneg.f32	s1, s1
+	bl	ocal_cexp		@ s2 / s3 = g_V
+	vmul.f32	s12, s10, s2
+	vmul.f32	s13, s11, s3
+	vsub.f32	s12, s12, s13	@ Re nu g_V
+	vmul.f32	s13, s10, s3
+	vmul.f32	s14, s11, s2
+	vadd.f32	s11, s13, s14	@ Im nu g_V
+	vmov.f32	s10, s12
+	@ I: g_I = exp(+d_I), zeta g_I into s8 / s9
+	mov	r0, r6
+	vldr	s0, [r4, #OCS_RAW + RW_AI]
+	bl	ocal_dlook		@ s0 / s1 = d_I
+	bl	ocal_cexp		@ s2 / s3 = g_I
+	vmul.f32	s12, s8, s2
+	vmul.f32	s13, s9, s3
+	vsub.f32	s12, s12, s13	@ Re zeta g_I
+	vmul.f32	s13, s8, s3
+	vmul.f32	s14, s9, s2
+	vadd.f32	s9, s13, s14	@ Im zeta g_I
+	vmov.f32	s8, s12
+	@ the monitor magnitudes
+	vmul.f32	s12, s8, s8
+	vmul.f32	s13, s9, s9
+	vadd.f32	s12, s12, s13
+	vsqrt.f32	s12, s12
+	vstr	s12, [r4, #OCS_MZN]	@ |zeta g_I|
+	vmul.f32	s12, s10, s10
+	vmul.f32	s13, s11, s11
+	vadd.f32	s12, s12, s13
+	vsqrt.f32	s12, s12
+	vstr	s12, [r4, #OCS_MNU]	@ |nu g_V|
+	@ F = (zeta g_I)(nu g_V)
+	vmul.f32	s12, s8, s10
+	vmul.f32	s13, s9, s11
+	vsub.f32	s12, s12, s13
+	vmul.f32	s13, s8, s11
+	vmul.f32	s14, s9, s10
+	vadd.f32	s11, s13, s14
+	vmov.f32	s10, s12
+	movs	r8, #0x10		@ bit 4: the correction applied
+.Lof_ref:
+	@ flags bit 6: the class; the reference term on F (s10 / s11)
+	ldrb	r0, [r4, #OCS_RAW + RW_CLS]
+	and	r1, r0, #1
+	orr	r8, r8, r1, lsl #6
+	vldr	s0, [r4, #OCS_RAW + RW_AV]
+	vldr	s1, [r4, #OCS_RAW + RW_SV]
+	tst	r0, #2
+	beq	.Lof_rv
+	vldr	s0, [r4, #OCS_RAW + RW_AI]	@ I is the reference
+	vldr	s1, [r4, #OCS_RAW + RW_SI]
+.Lof_rv:
+	vldr	s2, .Lof_k1000
+	vdiv.f32	s0, s2, s0	@ s_ref = 1000 / A_ref
+	vmul.f32	s1, s1, s0
+	vmul.f32	s1, s1, s0	@ sigma_ref^2 s_ref^2
+	vldr	s2, .Lof_kb
+	vmul.f32	s1, s1, s2	@ b
+	vldr	s2, .Lof_blim
+	vcmpe.f32	s2, s1
+	vmrs	APSR_nzcv, fpscr
+	blt	.Lof_end		@ b above 1 / 16, or NaN: no term
+	vmov.f32	s2, #1.0
+	tst	r0, #2
+	ite	ne
+	vaddne.f32	s1, s2, s1	@ 1 + b (I the reference)
+	vsubeq.f32	s1, s2, s1	@ 1 - b (V the reference)
+	vmul.f32	s10, s10, s1
+	vmul.f32	s11, s11, s1
+.Lof_end:
+	mov	r0, r8
+	pop	{r4, r5, r6, r7, r8, pc}
+	.p2align 2
+.Lof_k1000:
+	.word	0x447A0000		@ 1000.0
+.Lof_kb:
+	.word	0x328637BD		@ 1.5625e-8 = 1e-6 / 64 (nearest float)
+.Lof_blim:
+	.word	0x3D800000		@ 0.0625 = 1 / 16
+
+@ ----------------------------------------------------------------------------
+@ ocal_dlook - r0 = an OFFS entry (A_lo, A_hi, 14 stored nodes), s0 = A with A_lo / 16 <= A <=
+@   A_hi / 16 (so A[14] <= A <= A[0], A > 0 and finite). s = 1000 / A (vdiv: the same operation
+@   as OCS_OSN, so s_0 <= s <= s_14); j = the largest k in 0..13 with s_k <= s, by a binary
+@   search of four steps (8, 4, 2, 1) on the bits of OCS_OSN (positive floats order as unsigned
+@   integers), the step 2 skipped at j = 12; t = (s - s_j) x OCS_OIR[j], u = 1 - t; nodes a = j,
+@   b = j + 1, each re / im = (float) stored integer x scale (1e-6 for node 0..4, 1e-5 for node
+@   5..14; node 2 is 0: ocal_zero); d = u n_a + t n_b (re and im: the two products rounded,
+@   then the sum). Returns s0 / s1 = d (re, im). Changes r1..r3, r12, s0..s3, s12..s15.
+@ ----------------------------------------------------------------------------
+	.thumb_func
+	.type	ocal_dlook, %function
+ocal_dlook:
+	vldr	s1, .Ldl_k1000
+	vdiv.f32	s0, s1, s0	@ s = 1000 / A
+	ldr	r1, =OWN_OCAL + OCS_OSN
+	vmov	r2, s0			@ r2 = the bits of s
+	movs	r3, #0			@ r3 = j
+	ldr	r12, [r1, #4 * 8]
+	cmp	r12, r2
+	it	ls
+	movls	r3, #8			@ s_8 <= s
+	adds	r12, r3, #4
+	ldr	r12, [r1, r12, lsl #2]
+	cmp	r12, r2
+	it	ls
+	addls	r3, r3, #4		@ s_j+4 <= s
+	cmp	r3, #12
+	beq	.Ldl_s1			@ j + 2 = 14 is beyond the last interval
+	adds	r12, r3, #2
+	ldr	r12, [r1, r12, lsl #2]
+	cmp	r12, r2
+	it	ls
+	addls	r3, r3, #2		@ s_j+2 <= s
+.Ldl_s1:
+	adds	r12, r3, #1
+	ldr	r12, [r1, r12, lsl #2]
+	cmp	r12, r2
+	it	ls
+	addls	r3, r3, #1		@ s_j+1 <= s
+	add	r1, r1, r3, lsl #2	@ r1 = &s_j
+	vldr	s1, [r1]
+	vsub.f32	s1, s0, s1	@ s - s_j
+	vldr	s2, [r1, #OCS_OIR - OCS_OSN]
+	vmul.f32	s1, s1, s2	@ t
+	vmov.f32	s2, #1.0
+	vsub.f32	s2, s2, s1	@ u = 1 - t
+	@ the addresses of the two nodes: node k at entry + OE_NODE + 4 k for k < 2 and at
+	@ entry + OE_NODE + 4 (k - 1) = entry + 4 k for k > 2 (OE_NODE = 4), the gauge at ocal_zero
+	add	r1, r0, r3, lsl #2	@ r1 = entry + 4 j: node a = j for j >= 3
+	adds	r2, r1, #4		@ r2 = entry + 4 (j + 1): node b = j + 1 for j >= 2
+	cmp	r3, #2
+	bhs	.Ldl_hi
+	mov	r1, r2			@ j < 2: a at entry + 4 + 4 j
+	adds	r2, r2, #4		@ j = 0: b (node 1) at entry + 8
+	cmp	r3, #1
+	it	eq
+	ldreq	r2, =ocal_zero		@ j = 1: b is the gauge node
+	b	.Ldl_ld
+.Ldl_hi:
+	it	eq
+	ldreq	r1, =ocal_zero		@ j = 2: a is the gauge node
+.Ldl_ld:
+	ldrsh	r12, [r1, #0]		@ Re n_a
+	vmov	s12, r12
+	ldrsh	r12, [r1, #2]		@ Im n_a
+	vmov	s13, r12
+	ldrsh	r12, [r2, #0]		@ Re n_b
+	vmov	s14, r12
+	ldrsh	r12, [r2, #2]		@ Im n_b
+	vmov	s15, r12
+	vcvt.f32.s32	s12, s12
+	vcvt.f32.s32	s13, s13
+	vcvt.f32.s32	s14, s14
+	vcvt.f32.s32	s15, s15
+	vldr	s3, .Ldl_e6
+	cmp	r3, #5
+	it	hs
+	vldrhs	s3, .Ldl_e5		@ node a = j >= 5: 1e-5
+	vmul.f32	s12, s12, s3
+	vmul.f32	s13, s13, s3
+	vldr	s3, .Ldl_e6
+	cmp	r3, #4
+	it	hs
+	vldrhs	s3, .Ldl_e5		@ node b = j + 1 >= 5: 1e-5
+	vmul.f32	s14, s14, s3
+	vmul.f32	s15, s15, s3
+	vmul.f32	s12, s12, s2	@ u Re n_a
+	vmul.f32	s14, s14, s1	@ t Re n_b
+	vadd.f32	s0, s12, s14	@ Re d
+	vmul.f32	s13, s13, s2	@ u Im n_a
+	vmul.f32	s15, s15, s1	@ t Im n_b
+	vadd.f32	s1, s13, s15	@ Im d
+	bx	lr
+	.p2align 2
+.Ldl_k1000:
+	.word	0x447A0000		@ 1000.0
+.Ldl_e6:
+	.word	0x358637BD		@ 1e-6
+.Ldl_e5:
+	.word	0x3727C5AC		@ 1e-5
+
+@ ----------------------------------------------------------------------------
+@ ocal_cexp - s0 / s1 = v (complex) -> s2 / s3 = g = 1 + v + v^2 / 2 + .. + v^7 / 5040 (R8c.6
+@   item 6), by Horner on c_k = 1 / k! (float): p = c_6 + v c_7 (real c_7, so re = c_6 +
+@   vr c_7, im = vi c_7); then for k = 5..0: q = v p (re = vr pr - vi pi, im = vr pi + vi pr,
+@   each product rounded, then the sum), p = (c_k + Re q, Im q). The six steps are written
+@   out (CEXP_STEP), in the order c5, c4, c3, c2, c1 = 1, c0 = 1. Changes s12..s15.
+@ ----------------------------------------------------------------------------
+	.macro	CEXP_STEP		@ p = c_k + v p with c_k in s15 (p in s2 / s3, v in s0 / s1)
+	vmul.f32	s12, s0, s2	@ vr pr
+	vmul.f32	s13, s1, s3	@ vi pi
+	vsub.f32	s12, s12, s13	@ Re q
+	vmul.f32	s13, s0, s3	@ vr pi
+	vmul.f32	s14, s1, s2	@ vi pr
+	vadd.f32	s3, s13, s14	@ pi = Im q
+	vadd.f32	s2, s15, s12	@ pr = c_k + Re q
+	.endm
+
+	.thumb_func
+	.type	ocal_cexp, %function
+ocal_cexp:
+	vldr	s14, .Lce_c7
+	vldr	s15, .Lce_c6
+	vmul.f32	s12, s0, s14
+	vadd.f32	s2, s15, s12	@ pr = c6 + vr c7
+	vmul.f32	s3, s1, s14	@ pi = vi c7
+	vldr	s15, .Lce_c5
+	CEXP_STEP
+	vldr	s15, .Lce_c4
+	CEXP_STEP
+	vldr	s15, .Lce_c3
+	CEXP_STEP
+	vldr	s15, .Lce_c2
+	CEXP_STEP
+	vmov.f32	s15, #1.0	@ c1
+	CEXP_STEP
+	vmov.f32	s15, #1.0	@ c0
+	CEXP_STEP
+	bx	lr
+	.p2align 2
+.Lce_c7:
+	.word	0x39500D01		@ 1 / 5040
+.Lce_c6:
+	.word	0x3AB60B61		@ 1 / 720
+.Lce_c5:
+	.word	0x3C088889		@ 1 / 120
+.Lce_c4:
+	.word	0x3D2AAAAB		@ 1 / 24
+.Lce_c3:
+	.word	0x3E2AAAAB		@ 1 / 6
+.Lce_c2:
+	.word	0x3F000000		@ 1 / 2
 
 @ ----------------------------------------------------------------------------
 @ ocal_kv - r0 = fi -> r0 = 1 and s0 = kV[fi] when the MONITOR section calibrates fi, else
@@ -1481,7 +2230,8 @@ ocal_mon_get:
 
 @ ----------------------------------------------------------------------------
 @ ocal_raw - at every window close (meas_publish entry, before the hold test): the OCAL_RAW
-@   record: window number MO_SEQ, codes, lock 0 / 1, frequency, level, bias, N, class, flags
+@   record: window number MO_SEQ, codes, lock 0 / 1, frequency, level, bias, N, class (bit 0;
+@   bit 1 revision 8: the reference channel of meas_start is I), flags
 @   (bit 0 a saturated acquisition since the previous close, bit 1 the overload set published
 @   since then; both then cleared), Z_nom = K sum V' / sum I' (NaN when sum I' = 0),
 @   A_V = |sum V'| / (64 N), A_I = |sum I'| / (64 N) (NaN for N = 0), the noise powers MO_SIG,
@@ -1523,7 +2273,11 @@ ocal_raw:
 	str	r0, [r5, #RW_BIAS]
 	ldr	r0, [r6, #OM_N]
 	strh	r0, [r5, #RW_N]
-	ldr	r0, [r6, #OM_CLS]
+	ldr	r0, [r6, #OM_CLS]	@ class 0 / 1: bit 0
+	ldr	r1, [r6, #OM_REF]
+	cmp	r1, #0
+	it	ne
+	orrne	r0, r0, #2		@ bit 1: the window's reference channel is I (MO_REF 8)
 	strb	r0, [r5, #RW_CLS]
 	ldr	r0, [r4, #OCS_RFL]
 	ldr	r1, [r4, #OCS_DCLAMP]	@ entries of the DAC table in use clamped (OCAL_LEVEL)
@@ -2134,9 +2888,11 @@ ocal_write_rec:
 
 @ ----------------------------------------------------------------------------
 @ ocal_socrc_new - the short / open CRC of a new record (F20): the active record's
-@   +0x1C when its GAIN section is in use and the staged body (OCS_XTOT bytes, validated) holds
-@   a GAIN body byte-identical to it; else ocal_shopen_crc now. Returns r0. Changes r1..r3,
-@   r12.
+@   +0x1C when its GAIN section is in use and the staged body (OCS_XTOT bytes at OCAL_STG +
+@   0x40, validated) holds a GAIN body byte-identical to it, and (revision 8) the id-6 OFFS
+@   body is unchanged too: none in the staged body with OCS_OFF 0, or one byte-identical to
+@   the OCS_OFF body; else (a new, added or removed OFFS) ocal_shopen_crc now. Returns r0.
+@   Changes r1..r3, r12.
 @ ----------------------------------------------------------------------------
 	.thumb_func
 	.type	ocal_socrc_new, %function
@@ -2146,7 +2902,7 @@ ocal_socrc_new:
 	ldr	r5, [r4, #OCS_GAIN]	@ r5 = the active GAIN body or 0
 	cmp	r5, #0
 	beq	.Lsw_cur
-	add	r0, r4, #OCS_STAGE + RH_SIZE
+	ldr	r0, =OCAL_STG + RH_SIZE
 	ldr	r1, [r4, #OCS_XTOT]
 	movs	r2, #SID_GAIN
 	bl	ocal_find
@@ -2160,10 +2916,32 @@ ocal_socrc_new:
 	bne	.Lsw_cur		@ a new GAIN: the CRC of now
 	subs	r6, r6, #4
 	bne	.Lsw_cmp
+	ldr	r0, =OCAL_STG + RH_SIZE
+	ldr	r1, [r4, #OCS_XTOT]
+	movs	r2, #SID_OFFS
+	bl	ocal_find		@ r0 = the staged OFFS body or 0
+	ldr	r5, [r4, #OCS_OFF]	@ r5 = the OFFS body in use or 0
+	cmp	r0, #0
+	beq	.Lsw_onone
+	cmp	r5, #0
+	beq	.Lsw_cur		@ an OFFS added
+	movw	r6, #OH_SIZE + 6 * OB_SIZE	@ 5848 bytes
+.Lsw_ocmp:
+	ldr	r1, [r0], #4
+	ldr	r2, [r5], #4
+	cmp	r1, r2
+	bne	.Lsw_cur		@ a new OFFS: the CRC of now
+	subs	r6, r6, #4
+	bne	.Lsw_ocmp
+	b	.Lsw_keep
+.Lsw_onone:
+	cmp	r5, #0
+	bne	.Lsw_cur		@ the OFFS in use is removed
+.Lsw_keep:
 	ldr	r1, [r4, #OCS_ACT]
 	ldr	r0, =OCAL_BASE
 	add	r0, r0, r1, lsl #13
-	ldr	r0, [r0, #RH_SOCRC]	@ the GAIN is unchanged: its CRC is kept
+	ldr	r0, [r0, #RH_SOCRC]	@ the GAIN and the OFFS are unchanged: the CRC is kept
 	pop	{r4, r5, r6, pc}
 .Lsw_cur:
 	bl	ocal_shopen_crc
@@ -2193,7 +2971,7 @@ ocal_event:
 	pop	{r4, pc}
 
 @ ----------------------------------------------------------------------------
-@ ocal_commit - r0 = answer data. The staged body (OCS_STAGE + 0x40, OCS_XTOT bytes) passed
+@ ocal_commit - r0 = answer data. The staged body (OCAL_STG + 0x40, OCS_XTOT bytes) passed
 @   ocal_validate and the refusals. The write: target T and sequence from flash (ocal_scan,
 @   ocal_target, ocal_nextseq: 0 = status 3, nothing erased); the header staged (magic,
 @   format 1, header size, length, sequence, UID, short / open CRC, reserved 0, revoke word
@@ -2212,7 +2990,7 @@ ocal_commit:
 	sub	sp, #36			@ scan table at sp + 0
 	mov	r11, r0			@ r11 = answer data
 	ldr	r4, =OWN_OCAL
-	add	r5, r4, #OCS_STAGE	@ r5 = staged record
+	ldr	r5, =OCAL_STG		@ r5 = staged record (own.inc OCAL_STG)
 	ldr	r6, [r4, #OCS_XTOT]
 	adds	r6, r6, #RH_SIZE	@ r6 = L
 	mov	r0, sp
@@ -2339,7 +3117,8 @@ ocal_commit:
 @ h_ocal_info - OCAL_INFO, 64 bytes: flags u32, active slot u8, format u8,
 @   active length u16, active sequence u32, other sequence u32, active CRC u32, sections
 @   present u8, gain frequencies u8, monitor frequencies u8, sections rejected u8, T_max u16,
-@   pad u16, META time u32, META note 28 bytes, pad 4 (0).
+@   OFFS frequencies u8 (OCS_OFREQ: bit fi, id-6 valid bit 0 of the section in use; 0 before
+@   revision 8), pad u8 0, META time u32, META note 28 bytes, pad 4 (0).
 @ ----------------------------------------------------------------------------
 	.global	h_ocal_info
 	.thumb_func
@@ -2380,8 +3159,10 @@ h_ocal_info:
 	strb	r0, [r6, #23]
 	ldr	r0, [r4, #OCS_TMAX]
 	strh	r0, [r6, #24]
+	ldr	r0, [r4, #OCS_OFREQ]
+	strb	r0, [r6, #26]		@ OFFS frequencies
 	movs	r0, #0
-	strh	r0, [r6, #26]
+	strb	r0, [r6, #27]
 	str	r0, [r6, #60]
 	ldr	r1, [r4, #OCS_META]	@ META body: time u32, note 28 bytes
 	add	r2, r6, #28
@@ -2440,8 +3221,12 @@ h_ocal_read:
 
 @ ----------------------------------------------------------------------------
 @ h_ocal_write - OCAL_WRITE: confirmation u16 0x4F4B, offset u16, total u16
-@   (8..0x9C0, multiple of 4), CRC-32 u32 of the whole body, chunk = the bytes after byte 10
-@   (1..502). A chunk at offset 0 starts a new transfer; another chunk must start at the
+@   (8..0x1FA0, multiple of 4), CRC-32 u32 of the whole body, chunk = the bytes after byte 10
+@   (1..502). The chunks are staged at OCAL_STG + 0x40 + offset; total <= BODY_MAX and
+@   offset + chunk <= total are tested before any store, so every store lies in OCAL_STG + 0x40
+@   .. 0x2001FFDF. The staging buffer is not cleared at a start: stale bytes cannot pass, since a
+@   transfer starts only at offset 0 (OCS_XON, cleared at every start) and the last chunk
+@   passes only with the CRC-32 of the whole body. A chunk at offset 0 starts a new transfer; another chunk must start at the
 @   offset the previous answer named with the same total and CRC; a chunk ending beyond the
 @   total: status 2 (no data), the transfer as it was. A chunk that does not complete the body:
 @   answer the next offset u16. The last chunk: transfer CRC (status 7), ocal_validate (status
@@ -2499,7 +3284,7 @@ h_ocal_write:
 	str	r5, [r3, #OCS_XTOT]
 	str	r2, [r3, #OCS_XCRC]
 .Lwt_copy:
-	add	r0, r3, #OCS_STAGE + RH_SIZE
+	ldr	r0, =OCAL_STG + RH_SIZE
 	add	r0, r0, r4
 	add	r1, r8, #10
 	mov	r2, r6
@@ -2517,14 +3302,14 @@ h_ocal_write:
 	movs	r1, #2
 	pop	{r4, r5, r6, r7, r8, pc}
 .Lwt_last:
-	add	r0, r3, #OCS_STAGE + RH_SIZE
+	ldr	r0, =OCAL_STG + RH_SIZE
 	mov	r1, r5
 	bl	own_crc32
 	ldr	r3, =OWN_OCAL
 	ldr	r1, [r3, #OCS_XCRC]
 	cmp	r0, r1
 	bne	.Lwt_crc
-	add	r0, r3, #OCS_STAGE + RH_SIZE
+	ldr	r0, =OCAL_STG + RH_SIZE
 	mov	r1, r5
 	bl	ocal_validate
 	cmp	r0, #0

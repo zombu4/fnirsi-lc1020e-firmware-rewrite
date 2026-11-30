@@ -104,9 +104,10 @@ C = dict(INFO=0x00, PING=0x01, RESET=0x02, BATTERY=0x03, POWER_OFF=0x05, FACTORY
          UPDATE_MODE=0x84, BOOT_BEGIN=0x85, BOOT_DATA=0x86, BOOT_END=0x87, BOOT_INSTALL=0x88, BOOT_STATUS=0x89)
 E_KEY, E_SCREEN, E_SETTING, E_POWERED_OFF, E_MEASURE, E_SAVE, E_CAL = 0x90, 0x91, 0x93, 0x94, 0x95, 0x96, 0x97
 OK2, OFF2 = struct.pack('<H', 0x4F4B), struct.pack('<H', 0x4F46)
-CAPS_ALL, INFO_SIZE, STATE_SIZE, MEASURE_SIZE, COMPARE_SIZE = 0x1FEFFFFF, 58, 32, 66, 50   # bit 20 clear,
+CAPS_ALL, INFO_SIZE, STATE_SIZE, MEASURE_SIZE, COMPARE_SIZE = 0x3FEFFFFF, 58, 32, 66, 50   # bit 20 clear,
                                      # bit 21 direct set, bits 22..24 the stage-2 features, bit 28
-                                     # OCAL_LEVEL (revision 7 of the calibration area)
+                                     # OCAL_LEVEL (revision 7 of the calibration area), bit 29 the
+                                     # amplitude correction (section id 6, revision 8)
                                      # (60 Hz, tolerance modes, MEASURE marker byte 64 / SV_SAME), bit 25
                                      # the stage-3 sweep (own/cal.s), bit 26 the own calibration area
                                      # (own/ocal.s), bit 27 the start-up diagnostics (own/boot.s, INFO

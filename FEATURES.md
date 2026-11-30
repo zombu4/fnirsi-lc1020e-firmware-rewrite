@@ -51,6 +51,14 @@ What the firmware does and how, part by part. The [README](README.md) has the sh
   monitor. Commands 0x30..0x37 and event 0x98 (`PROTOCOL.md` 5.7 and 16); host fit `tools/ocal_fit.py`.
   The host collector `tools/ocal_run.py` takes its readings over USB (backups first, nothing written
   to flash, the settings it changed put back at the end) and writes the run file `ocal_fit.py` reads.
+- **Amplitude correction** (section id 6 of the area, capability bit 29, `PROTOCOL.md` 16.1): per
+  frequency and per V / I gain code a 15-node table over the signal amplitude, from full scale down
+  to below one count, so a reading is corrected for how the channel's gain depends on the signal
+  level, on top of the per-range / per-gain calibration. A reading outside what the table covers
+  keeps the per-range / per-gain calibration and the noise-bias term, without the level part, and
+  says so in its MEASURE flags (byte 65 bit
+  5). Records up to 8 KiB are written in one atomic step; firmware without the bit keeps using the
+  per-range / per-gain part of such a record.
 - **DAC test amplitude** (`OCAL_LEVEL` 0x38, capability bit 28, `PROTOCOL.md` 16.6): while a code lock
   holds, the test signal can be set anywhere from 0.05 to 2.34 V (the DAC's whole range), for
   measurements of the signal chain such as where it clips. Every release of the lock brings the

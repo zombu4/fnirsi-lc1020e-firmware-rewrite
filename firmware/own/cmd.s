@@ -36,7 +36,10 @@
 @   markers u8 (bit 0 main, bit 1 secondary: the value lies outside the manual's accuracy
 @   table, fmt.s MF_MARK, S2.1); OCAL flags u8 (bit 0 the gain
 @   correction applied, bit 1 GAIN present for the frequency but not at this cell, bit 2
-@   OCAL_LOCK active, bit 3 OF_RETAKE; ocal.s ocal_meas_flags).
+@   OCAL_LOCK active, bit 3 OF_RETAKE; with capability bit 29: bit 4 the amplitude correction
+@   of section id 6 applied, bit 5 id 6 covers the frequency but not this reading, bit 6 the
+@   published window's class where the gain is applied at the cell and id 6 covers the
+@   frequency; ocal.s ocal_meas_flags).
 @   Value block (15 bytes): value f32, the word the display formats, as read (R ohm, C nF, L
 @   uH, Z / X ohm, D / Q none, theta degree; fmt_value stores it before the formatter runs, so
 @   a negative R, C, L, D or Q keeps its sign here while its text is 0 or OL, revision 14),
@@ -650,7 +653,9 @@ h_lcr_set:
 @   (0x200011D0 / 0x200011D8, counts), window u32. From the window MEASURE published last
 @   (ocal_mon_get): A_V,ref = A_V |nu| / G[c5], A_I,ref = A_I / (G[c6] R[c8] |zeta|) with G from
 @   d_0802aee4 (bytes 1..128) and R from d_0802aeec (words, ohm), |nu| = |zeta| = 1 where the gain
-@   was not applied; V = kV A_V,ref, I = kV A_I,ref (ocal_kv). NaN (0x7FC00000) for V and I
+@   was not applied; with the amplitude correction of id 6 applied (revision 8) |nu| and |zeta|
+@   are |nu g_V| and |zeta g_I| (ocal.s ocal_offs);
+@   V = kV A_V,ref, I = kV A_I,ref (ocal_kv). NaN (0x7FC00000) for V and I
 @   without kV or outside the six frequencies; NaN for all four when no window was published
 @   or the published |Z| 0x200050C4 is 1e10 (the overload and no-reading sets).
 	.thumb_func
@@ -2026,7 +2031,7 @@ rec_measure:
 	ldr	r0, [r0]
 	strb	r0, [r4, #63]
 	bl	ocal_meas_flags		@ OCAL flags: gain applied, GAIN not at this cell, lock,
-	strb	r0, [r4, #65]		@ OF_RETAKE (ocal.s)
+	strb	r0, [r4, #65]		@ OF_RETAKE, id-6 bits 4..6 (ocal.s)
 	movs	r0, #MEASURE_SIZE
 	pop	{r4, r5, r6, pc}
 

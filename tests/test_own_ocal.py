@@ -1,7 +1,19 @@
 #!/usr/bin/env python3
 """test_own_ocal.py - the own calibration area of our build (firmware/own/ocal.s), emulator
 tests o01..o29 of the area; o30 / o31 the event OCAL_CHANGED of PROTOCOL.md 10 / 16; o32..o35 the
-DAC test amplitude OCAL_LEVEL of PROTOCOL.md 16.6 (and o17's OCAL_LEVEL session).
+DAC test amplitude OCAL_LEVEL of PROTOCOL.md 16.6 (and o17's OCAL_LEVEL session); o50..o68 the
+amplitude correction of section id 6 OFFS (OWN_CAL_DESIGN.md revision 8 with 8a / 8b / 8c:
+R8.8, R8b.6 item 4, R8c.8), capability bit 29.
+
+Revision 8 cases: expected values come from the design's rules (record layout R8b.6 item 1, value
+rules R8.4 item 3 / R8b.6 item 2, lookup R8b.6 item 3, series R8c.6 item 6, reference term R8c.4,
+flags R8.5 item 4 / R8c.6 item 5) through a host model written here (OffsModel): float32 at every
+operation in the order of ocal.s (each Python double result rounded to float32 with fr(): for +,
+-, *, / and sqrt of float32 operands one rounding of the double result equals the IEEE single
+result, since 53 >= 2 x 24 + 2), and a float64 model of the same formulas for the accuracy bounds.
+o55, o56 and o66 also need the build of commit 7dd73bd (the firmware on the meter before revision
+8): OCAL_OLD=<its firmware/build/own directory> with APP_OWN.bin and app_own.elf; without it those
+three fail and say so.
 
 Usage (from the repository root, after `make -C starter`, `make -C bootloader slot` and
 `make -C firmware own`):
@@ -25,8 +37,9 @@ Rigs:
     test_own_save.py style), system memory with the test UID (test_own_control.OwnMeter), the
     eight area pages added to the pages application code may write (until meter_model.py has them);
     functions and the command handlers called directly with SP =
-    0x200163A8, request payloads at 0x2001E000, answers at 0x2001E401 (odd: the handlers store
-    unaligned, as into CT_ANSB + 1). Every erase / program is logged by the model; a store
+    0x200163A8, request payloads at 0x20020000, answers at 0x20020401 (odd: the handlers store
+    unaligned, as into CT_ANSB + 1; above the 128 KiB the firmware uses, since revision 8 stages
+    OCAL_WRITE bodies at 0x2001E000..0x2001FFDF). Every erase / program is logged by the model; a store
     outside the model's gate is a violation and ends the call.
   - Ctl: test_own_control.Ctl (mode 'app' with timing, IWDG, USB, the measurement path), the area
     filled through its `patch` hook before the start.
@@ -39,9 +52,9 @@ Watches:
   The model has no read watch (unicorn read hooks are not used, meter_model.py header), so o22
   checks the section pointers and the walk's bound instead of the reads themselves.
 
-RUN LIMIT: the cases are 42 runs of this file at most (one per prefix; o01 is eight cases o01a..o01h,
+RUN LIMIT: the cases are 61 runs of this file at most (one per prefix; o01 is eight cases o01a..o01h,
 one per stage-1 input); o21 makes 674 commits in
-one DRig (each a small record), o03 / o05 about 150 cut runs.
+one DRig (each a small record), o03 / o05 about 150 cut runs; o53 about 400 ocal_gain calls.
 """
 
 import cmath
@@ -55,7 +68,8 @@ import zlib
 
 from unicorn import UC_HOOK_MEM_WRITE, UC_HOOK_CODE
 from unicorn.arm_const import (UC_ARM_REG_SP, UC_ARM_REG_R1, UC_ARM_REG_R4, UC_ARM_REG_R5, UC_ARM_REG_PC,
-                               UC_ARM_REG_R0)
+                               UC_ARM_REG_R0, UC_ARM_REG_R3, UC_ARM_REG_S0, UC_ARM_REG_S1, UC_ARM_REG_S2,
+                               UC_ARM_REG_S3)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -100,8 +114,15 @@ OCAL_PAGES = frozenset(range(OCAL_BASE, OCAL_END, 0x800))
 OCS = dict(FLAGS=0x00, ACT=0x04, ASEQ=0x08, OSEQ=0x0C, PRES=0x1C, REJ=0x20, META=0x24, GAIN=0x28, CLIP=0x2C,
            SETTLE=0x30, MON=0x34, BIAS=0x38, TMAX=0x3C, GFREQ=0x40, MFREQ=0x44, LOCK=0x48, LOCKT=0x4C,
            XNEXT=0x50, XTOT=0x54, XCRC=0x58, XON=0x5C, TST=0x60, TKIND=0x64, TTICK=0x68, TCNT=0x6C,
-           GFL=0x70, RFL=0x74, RST=0x78, KIND=0x7C, RAW=0xA0, TRACE=0xE0, STAGE=0x2E0,
-           DAMP=0x10, DUSED=0x14, DCLAMP=0x18)     # revision 7 (OCAL_LEVEL)
+           GFL=0x70, RFL=0x74, RST=0x78, KIND=0x7C, MZN=0x90, MNU=0x94, RAW=0xA0, TRACE=0xE0,
+           DAMP=0x10, DUSED=0x14, DCLAMP=0x18,     # revision 7 (OCAL_LEVEL)
+           OFF=0x2E0, OFREQ=0x2E4, OSN=0x300, OIR=0x33C, OEND=0x374)    # revision 8 (R8b.6 item 2, R8c.6 item 7)
+# the OCAL_WRITE staging buffer of own.inc (R8b.6 item 2, R8c.3 item 1); before revision 8 it was OWN_OCAL + 0x2E0
+STG = _equ('OCAL_STG', INC)
+STG_SIZE = _equ('OCAL_STG_SIZE', INC)
+BOOT_PREV = _equ('BOOT_PREV', INC)
+CAP_OCAL_OFFS = _equ('CAP_OCAL_OFFS', INC)
+BODY_MAX = 0x1FA0                               # R8b.6 item 2
 OF = dict(ACTIVE=1, V0=2, V1=4, NEWER=8, UID=16, SECT=32, RETAKE=64, LOCK=128, XFER=256, TRACE=512)
 MAGIC = 0x4C41434F
 MAXS = 0xFFFFFFFE
@@ -109,7 +130,7 @@ S_OK, S_UNKNOWN, S_BAD, S_NOTNOW, S_BUSY, S_STORAGE, S_SAFETY, S_XCRC = range(8)
 FL_OK, FL_GATE, FL_VERIFY = 0, 1, 5
 OK2 = struct.pack('<H', 0x4F4B)
 FREQS = (100, 120, 1000, 10000, 100000, 60)
-LENS = {0: 32, 1: 1992, 2: 64, 3: 84, 4: 28, 5: 4}
+LENS = {0: 32, 1: 1992, 2: 64, 3: 84, 4: 28, 5: 4, 6: 5848}
 GE = 332
 NAN = 0x7FC00000
 
@@ -127,7 +148,8 @@ C_CALIBRATE, C_BOOT_BEGIN = 0x27, 0x85
 MO = dict(SETL=0x0C, TSET=0x10, FREQ=0x14, LEVEL=0x18, BIAS=0x1C, SPEED=0x20, SCREEN=0x24, CODES=0x28,
           SEQ=0x2C, K=0x54, SUM=0x6C, TARM=0x08, N=0x3C)
 SP_TOP = 0x200163A8
-PAY, ANS = 0x2001E000, 0x2001E401
+PAY, ANS = 0x20020000, 0x20020401              # outside 0x20000000..0x2001FFFF (the staging buffer)
+V_BIAS = 0x2000113C                             # own.inc: bias, float volts
 V_BLOCK = 0x2000057C
 
 # commands for the Ctl rig (test_own_control's table, extended here when it lacks them)
@@ -280,11 +302,15 @@ def model_seq(s, T):
 # ---------------------------------------------------------------- the direct rig
 
 class DRig:
-    """Our build in mode 'app' (no starter, no slots), the area as given, not yet loaded."""
+    """Our build in mode 'app' (no starter, no slots), the area as given, not yet loaded; image = a
+    build directory with APP_OWN.bin and app_own.elf in place of ours (OCAL_OLD, revision 8 cases)."""
 
-    def __init__(self, s0=None, s1=None, timing=False):
+    def __init__(self, s0=None, s1=None, timing=False, image=None):
         m = OwnMeter(slots=(), records=(), starter=False, flash_mode='app')
-        m.load_own()
+        if image is None:
+            m.load_own()
+        else:
+            m.load_own(os.path.join(image, 'APP_OWN.bin'), os.path.join(image, 'app_own.elf'))
         m.app_pages = m.app_pages | OCAL_PAGES
         for i, img in enumerate((s0, s1)):
             if img is not None:
@@ -902,14 +928,15 @@ def o07_newer_format_2_record():
 @case
 def o08_unknown_id_and_wrong_length():
     """Section walk at load (o08): sections META (0), CLIP (2) with 60 bytes instead of 64, SETTLE (3)
-    correct, id 6 (8 bytes, unknown): present bits 0, 2, 3, 6 (0x4D); rejected bit 2; OF_SECT; the
+    correct, id 7 (8 bytes, unknown; id 6 is known since revision 8, o50): present bits 0, 2, 3, 7
+    (0x8D); rejected bit 2; OF_SECT; the
     CLIP pointer the default ocal_def_clip, SETTLE pointing at slot 0 + 0x40 + 36 + 64 + 4 (META
     36 bytes, the 60-byte CLIP section 64, its header 4); T_max 40 (the table's 40 > 26)."""
-    body = meta() + section(2, bytes(60)) + settle({(1, 2): 40}) + section(6, bytes(8))
+    body = meta() + section(2, bytes(60)) + settle({(1, 2): 40}) + section(7, bytes(8))
     rig = DRig(record(body, 1))
     rig.load()
     i = info(rig)
-    check(i['pres'] == 0x4D and i['rej'] == 0x04 and i['flags'] & OF['SECT'] and i['slot'] == 0, 'INFO %r' % i)
+    check(i['pres'] == 0x8D and i['rej'] == 0x04 and i['flags'] & OF['SECT'] and i['slot'] == 0, 'INFO %r' % i)
     check(rig.ocs('CLIP') == rig.s['ocal_def_clip'], 'CLIP pointer 0x%08X' % rig.ocs('CLIP'))
     check(rig.ocs('SETTLE') == OCAL_BASE + 0x40 + 36 + 64 + 4, 'SETTLE pointer 0x%08X' % rig.ocs('SETTLE'))
     check(rig.ocs('TMAX') == 40, 'T_max %d (the 40 of the table)' % rig.ocs('TMAX'))
@@ -1588,19 +1615,23 @@ OCAL_FUNCS = ('ocal_eval', 'ocal_scan', 'ocal_pick', 'ocal_target', 'ocal_nextse
               'ocal_trace_add', 'ocal_unlock', 'ocal_step', 'ocal_cal_busy', 'ocal_busy', 'ocal_lock_ok',
               'ocal_revoke', 'ocal_write_rec', 'ocal_socrc_new', 'ocal_event', 'ocal_commit', 'h_ocal_info',
               'h_ocal_read', 'h_ocal_write', 'h_ocal_rollback', 'h_ocal_lock', 'h_ocal_raw', 'ocal_raw_copy',
-              'h_ocal_trace', 'ocal_damp_now', 'ocal_dac_note', 'h_ocal_level')
+              'h_ocal_trace', 'ocal_damp_now', 'ocal_dac_note', 'h_ocal_level',
+              'ocal_onodes', 'ocal_vs_offs', 'ocal_xmask', 'ocal_offs', 'ocal_dlook', 'ocal_cexp')   # revision 8
 
 
 @case
 def o17_ram_write_watch():
     """What the area code never touches, m15 style (o17): from reset, through a session of every
     OCAL command (INFO, READ, WRITE of a GAIN + CLIP + SETTLE body, ROLLBACK 0, LOCK, RAW, TRACE
-    arm / read, MONITOR) and 3 s of measurement: no store by code of ocal.s outside OWN_OCAL and the
-    stack (0x20010000..0x200163A7, below the vendor stack top), no store at all to OWN_STAGE during
-    the OCAL commands, and no store by ocal.s to 0x2000057C..0x2000118F."""
+    arm / read, MONITOR) and 3 s of measurement: no store by code of ocal.s outside OWN_OCAL, the
+    stack (0x20010000..0x200163A7, below the vendor stack top) and (revision 8, R8c.3 item 3) the
+    staging buffer 0x2001E000..0x2001FFDF, which only h_ocal_write (the chunks) and ocal_commit (the
+    header it stages) may store to; no store at all to OWN_STAGE during the OCAL commands, and no
+    store by ocal.s to 0x2000057C..0x2000118F."""
     r = func_ranges(nm(OWN_ELF))
     lo = min(r[f][0] for f in OCAL_FUNCS)
     hi = max(r[f][1] for f in OCAL_FUNCS)
+    wr = writer_ranges()
     ansb = OWN_CTL + 0x8A0                           # ctl.inc CT_ANSB: status + 511 answer bytes
     rig = Ctl(source=DutSource('R', 1000.0), patch=ocal_patch())
     bad, stage = [], []
@@ -1608,7 +1639,9 @@ def o17_ram_write_watch():
     def any_store(uc, acc, addr, size, value, user):
         pc = uc.reg_read(UC_ARM_REG_PC)
         if lo <= pc < hi and not (OWN_OCAL <= addr < OWN_OCAL + OCAL_SIZE or 0x20010000 <= addr < SP_TOP
-                                  or ansb <= addr < ansb + 512):
+                                  or ansb <= addr < ansb + 512
+                                  or (STG <= addr and addr + size <= STG + STG_SIZE
+                                      and any(a <= pc < b for a, b in wr))):
             bad.append((pc, addr, size))
     rig.m.uc.hook_add(UC_HOOK_MEM_WRITE, any_store, begin=0x20000000, end=0x20023FFF)
     rig.up()
@@ -2166,6 +2199,923 @@ def o35_ocal_level_does_not_survive_a_relock():
     check(ctl_ocs(rig, 'LOCK') != 0 and ctl_ocs(rig, 'DUSED') == 0,
           'relock: LOCK 0x%X DUSED 0x%X' % (ctl_ocs(rig, 'LOCK'), ctl_ocs(rig, 'DUSED')))
     check_table(rig, u2f(rig.rd(V_LEVEL)), 'relock')
+    return True
+
+
+# ================================================================ revision 8: section id 6 OFFS
+
+def fr(x):
+    """x rounded to float32 (round to nearest even; NaN and infinities kept; an overflow gives inf, as
+    the FPU does in round-to-nearest)."""
+    if x != x or x in (math.inf, -math.inf):
+        return x
+    try:
+        return struct.unpack('<f', struct.pack('<f', x))[0]
+    except OverflowError:
+        return math.copysign(math.inf, x)
+
+
+NODE_A = (2047.5, 1968.0, 1141.0, 803.0, 620.0) + tuple(620.0 / 2 ** k for k in range(1, 11))   # R8b.2 item 1
+OFFS_LEN = 5848                                 # R8b.6 item 1: 64 + 6 x 964
+OE = 60                                         # entry: A_lo, A_hi, 14 x (re, im)
+E6, E5 = u2f(0x358637BD), u2f(0x3727C5AC)       # 1e-6, 1e-5 as float32 (R8c.6 item 6)
+KB = u2f(0x328637BD)                            # 1e-6 / 64 as float32 (R8c.4 item 2)
+BLIM = 0.0625                                   # ocal.s ocal_offs: no reference term for b above 1 / 16
+CEXP_C = tuple(fr(1.0 / math.factorial(k)) for k in (7, 6, 5, 4, 3, 2))   # R8c.6 item 6: 1 / k!
+BIAS05 = 0x3F000000                             # 0.5 V, entry 1 of ctl.s tab_bias (fact 24)
+ZETA8 = {cell_bit(c8, c6): 1 / B86[(c8, c6)] for c8 in range(4) for c6 in range(8)}
+NU8 = {c: 1 / A5[c] for c in range(8)}
+FULL_EXTRA = clip() + settle() + monitor({2: 1e-3}) + bias()    # 68 + 88 + 32 + 8 (R8b.6 item 1's 232 with META)
+
+
+def gain_fis(fis, masks=None):
+    """GAIN calibrating every cell of each fi in fis (zeta = 1 / B86, nu = 1 / A5, the four bits);
+    masks {fi: (zm, zp, nm, np)} replaces the bits of a fi."""
+    masks = masks or {}
+    return gain({fi: gain_entry(*masks.get(fi, (0xFFFFFFFF, 0xFFFFFFFF, 0xFF, 0xFF)), zeta=ZETA8, nu=NU8)
+                 for fi in fis})
+
+
+def node_vals(fi, e, amp):
+    """14 stored (re, im) of entry e at fi: a fixed pattern of integers within -amp..amp."""
+    return [((((fi * 31 + e * 17 + k * 7) % 41) - 20) * amp // 20, (((fi * 13 + e * 11 + k * 5) % 37) - 18) * amp // 18)
+            for k in range(14)]
+
+
+def offs_block(fi, valid=1, mv=0xFF, mi=0xFF, ext=None, amp=4000, nodes=None, pad=0):
+    """One fi of id 6 (R8b.6 item 1): every entry e with its mask bit (e 0..7 V c5 = e, 8..15 I c6 = e - 8)
+    gets the extent ext.get(e, (10, 32760)) (the whole node range: 16 A[14] = 9.6875 <= 10, 16 A[0] =
+    32760) and the nodes nodes.get(e), else node_vals(fi, e, amp)."""
+    ext, nodes = ext or {}, nodes or {}
+    ent = {}
+    for e in range(16):
+        if (mv >> e if e < 8 else mi >> (e - 8)) & 1:
+            lo, hi = ext.get(e, (10, 32760))
+            ent[e] = (lo, hi, nodes.get(e) or node_vals(fi, e, amp))
+    return dict(valid=valid, mv=mv, mi=mi, pad=pad, ent=ent)
+
+
+def offs_bytes(blocks, A=NODE_A, kg=(15, 2, 0), raw=None):
+    """The id-6 body from its byte layout (R8b.6 item 1): K u8, gauge index u8, u16, A[15] f32; per fi
+    valid, mV, mI, pad, then 16 entries {A_lo u16, A_hi u16, 14 x (re i16, im i16)}, an entry without
+    data 60 zero bytes; raw {(fi, e): 60 bytes} replaces an entry."""
+    raw = raw or {}
+    b = struct.pack('<BBH', *kg) + struct.pack('<15f', *A)
+    for fi in range(6):
+        blk = blocks.get(fi, dict(valid=0, mv=0, mi=0, ent={}))
+        b += struct.pack('<BBBB', blk['valid'], blk['mv'], blk['mi'], blk.get('pad', 0))
+        for e in range(16):
+            if (fi, e) in raw:
+                b += raw[(fi, e)]
+            elif e in blk['ent']:
+                lo, hi, nd = blk['ent'][e]
+                b += struct.pack('<HH', lo, hi) + b''.join(struct.pack('<hh', x, y) for x, y in nd)
+            else:
+                b += bytes(OE)
+    check(len(b) == OFFS_LEN, 'id-6 body %d bytes' % len(b))
+    return b
+
+
+def offs(blocks, **kw):
+    return section(6, offs_bytes(blocks, **kw))
+
+
+def r8_blocks(fis=range(6), **kw):
+    return {fi: offs_block(fi, **kw) for fi in fis}
+
+
+def r8_body(blocks=None, extra=b''):
+    """META, GAIN of every fi, extra (sections 2..5), OFFS (every fi with every table by default)."""
+    return meta() + gain_fis(range(6)) + extra + offs(r8_blocks() if blocks is None else blocks)
+
+
+def c32(z):
+    return complex(fr(z.real), fr(z.imag))
+
+
+def cmul(ar, ai, br, bi):
+    """ocal.s's complex product: re = ar br - ai bi, im = ar bi + ai br, each product rounded, then the sum."""
+    return fr(fr(ar * br) - fr(ai * bi)), fr(fr(ar * bi) + fr(ai * br))
+
+
+class OffsModel:
+    """ocal_gain for a record with GAIN = gain_fis(range(6)) and id 6 = blocks (offs_block's dicts; {}
+    none), in float32 at every operation in the order of the design (R8.5 item 3 with R8b.6 item 3:
+    s, the node search, t, d = (1 - t) n_j + t n_j+1; R8c.6 item 6: the series to v^7; R8.5 item 3
+    step 7: F = (zeta g_I)(nu g_V); R8c.4 item 2: the reference term), and in float64 (gain64)."""
+
+    def __init__(self, blocks, A=NODE_A):
+        self.blocks = blocks
+        self.A = [fr(a) for a in A]
+        self.osn = [fr(1000.0 / a) for a in self.A]                                # R8b.6 item 2: OCS_OSN
+        self.oir = [fr(1.0 / fr(self.osn[k + 1] - self.osn[k])) for k in range(14)]  # OCS_OIR
+        self.ofreq = sum(1 << fi for fi, b in blocks.items() if b['valid'] & 1)
+
+    @staticmethod
+    def node32(nodes, k):
+        """Node k: 0 for the gauge (k 2), else the stored integer (index k for k < 2, k - 1 above) x 1e-6
+        (stored index 0..3, nodes 0..4) or 1e-5 (stored 4..13, nodes 5..14)."""
+        if k == 2:
+            return 0.0, 0.0
+        x, y = nodes[k if k < 2 else k - 1]
+        sc = E6 if k < 5 else E5
+        return fr(x * sc), fr(y * sc)
+
+    def search(self, s):
+        """j by four steps 8, 4, 2, 1 on the float bits (positive floats order as integers), checked
+        against the definition: the largest k in 0..13 with s_k <= s."""
+        sb, ob = f2u(s), [f2u(x) for x in self.osn]
+        j = 8 if ob[8] <= sb else 0
+        if ob[j + 4] <= sb:
+            j += 4
+        if j != 12 and ob[j + 2] <= sb:
+            j += 2
+        if ob[j + 1] <= sb:
+            j += 1
+        want = max(k for k in range(14) if self.osn[k] <= s)
+        check(j == want, 'model search: j %d, largest k with s_k <= s %d (s %r)' % (j, want, s))
+        return j
+
+    def dlook32(self, nodes, a):
+        s = fr(1000.0 / a)
+        j = self.search(s)
+        t = fr(fr(s - self.osn[j]) * self.oir[j])
+        u = fr(1.0 - t)
+        na, nb = self.node32(nodes, j), self.node32(nodes, j + 1)
+        return fr(fr(na[0] * u) + fr(nb[0] * t)), fr(fr(na[1] * u) + fr(nb[1] * t))
+
+    @staticmethod
+    def cexp32(vr, vi):
+        """1 + v + .. + v^7 / 7! by Horner on c_k = 1 / k!: p = c6 + v c7, then p = c_k + v p for k 5..0."""
+        c7, c6, c5, c4, c3, c2 = CEXP_C
+        pr, pi = fr(c6 + fr(vr * c7)), fr(vi * c7)
+        for ck in (c5, c4, c3, c2, 1.0, 1.0):
+            qr = fr(fr(vr * pr) - fr(vi * pi))
+            pr, pi = fr(ck + qr), fr(fr(vr * pi) + fr(vi * pr))
+        return pr, pi
+
+    def covered(self, fi, c5, c6, c8, av, ai, bias_bits):
+        """Tests 1..4 of R8.5 item 3 (bias, c8, masks, extents in 1 / 16 count)."""
+        blk = self.blocks[fi]
+        v = blk['valid']
+        if not (bias_bits == 0 or (bias_bits == BIAS05 and v & 2)):
+            return False
+        if v >> (4 + c8) & 1 or not blk['mv'] >> c5 & 1 or not blk['mi'] >> c6 & 1:
+            return False
+        ev, ei = blk['ent'][c5], blk['ent'][8 + c6]
+        return ev[0] / 16 <= av <= ev[1] / 16 and ei[0] / 16 <= ai <= ei[1] / 16
+
+    def gain32(self, fi, c5, c6, c8, av, ai, sv, si, cls, bias_bits):
+        """(OCS_GFL, F re, F im, OCS_MZN, OCS_MNU) of ocal_gain for a cell GAIN calibrates."""
+        z, n = c32(ZETA8[cell_bit(c8, c6)]), c32(NU8[c5])
+        zr, zi, nr, ni = z.real, z.imag, n.real, n.imag
+        mz = fr(math.sqrt(fr(fr(zr * zr) + fr(zi * zi))))
+        mn = fr(math.sqrt(fr(fr(nr * nr) + fr(ni * ni))))
+        Fr, Fi = cmul(zr, zi, nr, ni)
+        if not self.ofreq >> fi & 1:
+            return 1, Fr, Fi, mz, mn
+        flags = 0x21
+        if self.covered(fi, c5, c6, c8, av, ai, bias_bits):
+            blk = self.blocks[fi]
+            dvr, dvi = self.dlook32(blk['ent'][c5][2], av)
+            gvr, gvi = self.cexp32(-dvr, -dvi)
+            nr, ni = cmul(nr, ni, gvr, gvi)
+            dir_, dii = self.dlook32(blk['ent'][8 + c6][2], ai)
+            gir, gii = self.cexp32(dir_, dii)
+            zr, zi = cmul(zr, zi, gir, gii)
+            mz = fr(math.sqrt(fr(fr(zr * zr) + fr(zi * zi))))
+            mn = fr(math.sqrt(fr(fr(nr * nr) + fr(ni * ni))))
+            Fr, Fi = cmul(zr, zi, nr, ni)
+            flags = 0x11
+        flags |= (cls & 1) << 6
+        aref, sig = (ai, si) if cls & 2 else (av, sv)
+        s = math.inf if aref == 0 else fr(1000.0 / aref)
+        b = fr(fr(fr(sig * s) * s) * KB)
+        if b <= BLIM:
+            m = fr(1.0 + b) if cls & 2 else fr(1.0 - b)
+            Fr, Fi = fr(Fr * m), fr(Fi * m)
+        return flags, Fr, Fi, mz, mn
+
+    def d64(self, nodes, a):
+        """d in float64: linear in s = 1000 / A between the header's nodes (the stored A), node values
+        integer x 1e-6 / 1e-5, node 2 zero."""
+        sk = [1000.0 / x for x in self.A]
+        s = 1000.0 / a
+        j = max(k for k in range(14) if sk[k] <= s)
+        t = (s - sk[j]) / (sk[j + 1] - sk[j])
+
+        def nv(k):
+            if k == 2:
+                return 0j
+            x, y = nodes[k if k < 2 else k - 1]
+            sc = 1e-6 if k < 5 else 1e-5
+            return complex(x * sc, y * sc)
+        return (1 - t) * nv(j) + t * nv(j + 1)
+
+    def gain64(self, fi, c5, c6, c8, av, ai, sv, si, cls):
+        """F of a covered reading in float64: zeta nu exp(-d_V + d_I) (1 +- b), b = sigma_ref^2 /
+        (64 A_ref^2) (no term above 1 / 16)."""
+        blk = self.blocks[fi]
+        z, n = c32(ZETA8[cell_bit(c8, c6)]), c32(NU8[c5])
+        f = z * n * cmath.exp(-self.d64(blk['ent'][c5][2], av) + self.d64(blk['ent'][8 + c6][2], ai))
+        aref, sig = (ai, si) if cls & 2 else (av, sv)
+        b = sig / (64.0 * aref * aref)
+        if b <= BLIM:
+            f *= (1 + b) if cls & 2 else (1 - b)
+        return f
+
+
+def gain_call(rig, fi, codes, av, ai, sv=0.0, si=0.0, cls=1, bias=0):
+    """ocal_gain for one window (the raw record as ocal_raw leaves it): V_FREQ of fi, V_BIAS = the
+    bits bias, codes (c5, c6, c8), the class byte cls (bit 0 class, bit 1 I the reference), A_V, A_I,
+    sigma^2 V / I. Returns (r0, OCS_GFL, s0 bits, s1 bits, OCS_MZN bits, OCS_MNU bits)."""
+    c5, c6, c8 = codes
+    rig.wr(V_FREQ, FREQS[fi])
+    rig.wr(V_BIAS, bias)
+    raw = OWN_OCAL + OCS['RAW']
+    rig.wr(raw + 4, bytes((c5, c6, c8, 0)))
+    rig.wr(raw + 22, bytes((cls,)))
+    rig.wr(raw + 32, struct.pack('<4f', av, ai, sv, si))
+    r = rig.call('ocal_gain')
+    uc = rig.m.uc
+    return (r, rig.ocs('GFL'), uc.reg_read(UC_ARM_REG_S0) & 0xFFFFFFFF, uc.reg_read(UC_ARM_REG_S1) & 0xFFFFFFFF,
+            rig.ocs('MZN'), rig.ocs('MNU'))
+
+
+def check_gain(rig, model, fi, codes, av, ai, sv=0.0, si=0.0, cls=1, bias=0, what=''):
+    """gain_call against model.gain32, bit for bit (flags, F, |zeta..|, |nu..|); the inputs float32."""
+    av, ai, sv, si = fr(av), fr(ai), fr(sv), fr(si)
+    got = gain_call(rig, fi, codes, av, ai, sv, si, cls, bias)
+    fl, Fr, Fi, mz, mn = model.gain32(fi, *codes, av, ai, sv, si, cls, bias)
+    want = (1, fl, f2u(Fr), f2u(Fi), f2u(mz), f2u(mn))
+    check(got == want, '%s fi %d codes %r A_V %r A_I %r s2 %r / %r class %d bias 0x%X:\n  firmware %s\n  model    %s'
+          % (what, fi, codes, av, ai, sv, si, cls, bias, ['0x%X' % x for x in got], ['0x%X' % x for x in want]))
+    return got
+
+
+def need_old():
+    old = os.environ.get('OCAL_OLD')
+    check(old and os.path.exists(os.path.join(old, 'APP_OWN.bin')) and os.path.exists(os.path.join(old, 'app_own.elf')),
+          'OCAL_OLD (the firmware/build/own directory of commit 7dd73bd) not given or without APP_OWN.bin / app_own.elf')
+    return old
+
+
+def staging_watch(rig):
+    """UC_HOOK_MEM_WRITE on 0x2001E000..0x2001FFFF: (pc, address, size) of every store."""
+    out = []
+    rig.m.uc.hook_add(UC_HOOK_MEM_WRITE, lambda uc, acc, ad, s, v, u: out.append((uc.reg_read(UC_ARM_REG_PC), ad, s)),
+                      begin=STG, end=0x2001FFFF)
+    return out
+
+
+def writer_ranges():
+    """The code that may store into the staging buffer (R8c.3 items 2, 3): h_ocal_write (the chunks)
+    and ocal_commit (the record header it stages before the write)."""
+    r = func_ranges(nm(OWN_ELF))
+    return [r['h_ocal_write'], r['ocal_commit']]
+
+
+@case
+def o50_sizes_walk_and_the_8080_byte_body():
+    """Sizes and the walk (R8b.6 items 1, 4; R8.5 item 2; o50): OCAL_WRITE accepts the 8080-byte body of
+    ids 0..6 (META 36, GAIN 1996, CLIP 68, SETTLE 88, MONITOR 32, BIAS 8, OFFS 5852): status 0, slot 0
+    sequence 1, 4 page erases, every operation in the area, the record length 0x40 + 8080 and its body
+    the bytes sent; after the load: present 0x7F, rejected 0, OCS_OFF = slot 0 + 0x40 + 8080 - 5848 (the
+    OFFS body, the last section), OCS_OFREQ 0x3F, OCAL_INFO byte 26 0x3F; OCS_TMAX, OCS_GFREQ, OCS_MFREQ and
+    the six pointers of ids 0..5 equal those of the same record without id 6 (the walk's word 6 stays in
+    its table). A first chunk with total 0x1FA4 (BODY_MAX + 4): status 2, no data, no transfer open.
+    ocal_lens 6 = 5848: an id-6 section of 5844 bytes is a structure fault at the write (section 6,
+    index 0xFFFF, no flash operation) and at load its rejected bit 6 with OF_SECT, OCS_OFF 0, GAIN in use."""
+    body = r8_body(extra=FULL_EXTRA)
+    check(len(body) == 8080, 'body %d bytes' % len(body))
+    rig = DRig()
+    rig.load()
+    rig.clear_log()
+    r = rig.write(body)
+    check(r == (S_OK, struct.pack('<BBI', 0, 0, 1)), 'write of 8080 bytes: %r' % (r,))
+    er = [x for x in rig.ops() if x[0] == 'erase']
+    check(er == [('erase', OCAL_BASE + k * 0x800) for k in range(4)], 'erases %r' % er)
+    check_ops_in_area(rig, 'o50')
+    s0 = rig.slot(0)
+    check(u32(s0, 8) == 0x40 + 8080 and s0[0x40:0x40 + 8080] == body, 'slot 0: length %d, body equal %r'
+          % (u32(s0, 8), s0[0x40:0x40 + 8080] == body))
+    i = info(rig)
+    check(i['pres'] == 0x7F and i['rej'] == 0 and i['len'] == 0x40 + 8080 and i['pad'] == 0x003F
+          and not i['flags'] & OF['SECT'], 'INFO %r' % i)
+    check(rig.ocs('OFF') == OCAL_BASE + 0x40 + 8080 - OFFS_LEN and rig.ocs('OFREQ') == 0x3F,
+          'OCS_OFF 0x%08X OCS_OFREQ 0x%X' % (rig.ocs('OFF'), rig.ocs('OFREQ')))
+    ref = DRig(record(meta() + gain_fis(range(6)) + FULL_EXTRA, 1))
+    ref.load()
+    for k in ('TMAX', 'GFREQ', 'MFREQ', 'META', 'GAIN', 'CLIP', 'SETTLE', 'MON', 'BIAS'):
+        check(rig.ocs(k) == ref.ocs(k), '%s 0x%X, without id 6 0x%X' % (k, rig.ocs(k), ref.ocs(k)))
+    r = rig.handler('h_ocal_write', OK2 + struct.pack('<HHI', 0, BODY_MAX + 4, 0) + bytes(480))
+    check(r == (S_BAD, b'') and rig.ocs('XON') == 0, 'total 0x1FA4: %r, XON %d' % (r, rig.ocs('XON')))
+    bad6 = meta() + gain_fis(range(6)) + section(6, bytes(OFFS_LEN - 4))
+    rig.clear_log()
+    r = rig.write(bad6)
+    check(r == (S_BAD, struct.pack('<BH', 6, 0xFFFF)) and not rig.ops(), 'id 6 of 5844 bytes: %r' % (r,))
+    rig2 = DRig(record(bad6, 1))
+    rig2.load()
+    i = info(rig2)
+    check(i['rej'] == 0x40 and i['pres'] == 0x43 and i['flags'] & OF['SECT'] and rig2.ocs('OFF') == 0
+          and rig2.ocs('GAIN') != 0 and i['pad'] == 0, 'id 6 of 5844 bytes at load: INFO %r' % i)
+    return True
+
+
+@case
+def o51_pair_and_cross_mask_rules():
+    """Pair and cross-mask rules (R8.4 item 2, o51): an id 6 without id 1 -> status 2, section 6, index
+    0xFFFC; an mV bit c5 whose nu lacks a bit (fi 2, nu magnitude bit 3 clear) and an mI bit c6 no
+    c8 has a zeta cell for (fi 4, c6 5 cleared at every c8) -> index 0xFFFB; mI c6 5 with only c8 3
+    holding that zeta cell passes (status 0). Each refusal: no flash operation. The same bodies as
+    flash records: rejected bit 6, OF_SECT, OCS_OFF 0, OCS_OFREQ 0; with GAIN present (the cross-mask
+    records) ocal_gain at fi 2 / fi 4 applies zeta nu alone: flags 1, the model's id-1 result."""
+    c6_5 = sum(1 << cell_bit(c8, 5) for c8 in range(4))
+    keep3 = sum(1 << cell_bit(c8, 5) for c8 in range(3))
+    no_gain = meta() + offs(r8_blocks())
+    nu_gap = meta() + gain_fis(range(6), {2: (0xFFFFFFFF, 0xFFFFFFFF, 0xFF & ~(1 << 3), 0xFF)}) + offs(r8_blocks())
+    zeta_gap = meta() + gain_fis(range(6), {4: (0xFFFFFFFF & ~c6_5, 0xFFFFFFFF, 0xFF, 0xFF)}) + offs(r8_blocks())
+    one_c8 = meta() + gain_fis(range(6), {4: (0xFFFFFFFF & ~keep3, 0xFFFFFFFF & ~keep3, 0xFF, 0xFF)}) + offs(r8_blocks())
+    rig = DRig()
+    rig.load()
+    for body, idx in ((no_gain, 0xFFFC), (nu_gap, 0xFFFB), (zeta_gap, 0xFFFB)):
+        rig.clear_log()
+        r = rig.write(body)
+        check(r == (S_BAD, struct.pack('<BH', 6, idx)) and not rig.ops(), 'index 0x%X: %r' % (idx, r))
+    check(rig.write(one_c8)[0] == S_OK, 'mI c6 5 with the zeta cell at c8 3 only refused')
+    base = OffsModel({})
+    for body, fi in ((no_gain, None), (nu_gap, 2), (zeta_gap, 4)):
+        r2 = DRig(record(body, 1))
+        r2.load()
+        i = info(r2)
+        check(i['rej'] & 0x40 and i['flags'] & OF['SECT'] and r2.ocs('OFF') == 0 and r2.ocs('OFREQ') == 0,
+              'load of a rule-breaking id 6: INFO %r OFF 0x%X' % (i, r2.ocs('OFF')))
+        if fi is not None:
+            check(r2.ocs('GAIN') != 0, 'GAIN not in use')
+            check_gain(r2, base, fi, (0, 0, 1), 900.0, 1000.0, what='id 1 alone')
+    return True
+
+
+@case
+def o52_every_value_rule_of_id_6_once():
+    """Value rules of id 6 (R8.4 item 3, R8b.6 item 2, o52): each rule broken once through OCAL_WRITE ->
+    status 2, section 6 and its index (header 0xFFFA; 17 fi + 0 the four bytes; 17 fi + 1 + e entry e),
+    no flash operation; the same body as a flash record: rejected bit 6, OCS_OFF 0. Header: K 14,
+    gauge index 3, the halfword 1, A[2] 1140, A[0] 2048, A[0] NaN, A[6] = A[5], A[14] 0.4, A[0] one ulp
+    above A[1] (equal float32 s = 1000 / A). Fi 3: pad 1,
+    valid bit 2, valid bit 3, bit 1 without bit 0, an mV / mI bit without bit 0. Fi 1 V entry c5 2
+    (e 2): A_lo = A_hi, A_lo > A_hi, A_lo 9 < 16 A[14], A_hi 32761 > 16 A[0]; I entry c6 5 (e 13): a
+    node re 30001, a node im -30001; V entry c5 7 without its mask bit but one byte 1. The edges pass
+    (status 0): nodes +30000 / -30000, A_lo 10, A_hi 32760, A[14] 0.5."""
+    def blocks_with(fi, **kw):
+        b = r8_blocks()
+        b[fi] = offs_block(fi, **kw)
+        return b
+    A = list(NODE_A)
+
+    def a_with(k, v):
+        a = list(A)
+        a[k] = v
+        return a
+    nd = node_vals(1, 13, 4000)
+    cases = [(dict(blocks=r8_blocks(), kg=(14, 2, 0)), 0xFFFA), (dict(blocks=r8_blocks(), kg=(15, 3, 0)), 0xFFFA),
+             (dict(blocks=r8_blocks(), kg=(15, 2, 1)), 0xFFFA), (dict(blocks=r8_blocks(), A=a_with(2, 1140.0)), 0xFFFA),
+             (dict(blocks=r8_blocks(), A=a_with(0, 2048.0)), 0xFFFA),
+             (dict(blocks=r8_blocks(), A=a_with(0, float('nan'))), 0xFFFA),
+             (dict(blocks=r8_blocks(), A=a_with(6, A[5])), 0xFFFA), (dict(blocks=r8_blocks(), A=a_with(14, 0.4)), 0xFFFA),
+             # A[0] one ulp above A[1] = 1968.0 (0x44F60001 / 0x44F60000): strictly decreasing, but 1000 / A
+             # rounds to one float32 for both, so the s difference ocal_onodes inverts would be 0
+             (dict(blocks=r8_blocks(), A=a_with(0, 1968.0001220703125)), 0xFFFA),
+             (dict(blocks=blocks_with(3, pad=1)), 51), (dict(blocks=blocks_with(3, valid=5)), 51),
+             (dict(blocks=blocks_with(3, valid=9)), 51), (dict(blocks=blocks_with(3, valid=2, mv=0, mi=0)), 51),
+             (dict(blocks=blocks_with(3, valid=0, mv=1, mi=0)), 51), (dict(blocks=blocks_with(3, valid=0, mv=0, mi=1)), 51),
+             (dict(blocks=blocks_with(1, ext={2: (1000, 1000)})), 17 + 1 + 2),
+             (dict(blocks=blocks_with(1, ext={2: (2000, 1000)})), 17 + 1 + 2),
+             (dict(blocks=blocks_with(1, ext={2: (9, 32760)})), 17 + 1 + 2),
+             (dict(blocks=blocks_with(1, ext={2: (10, 32761)})), 17 + 1 + 2),
+             (dict(blocks=blocks_with(1, nodes={13: [(30001, 0)] + nd[1:]})), 17 + 1 + 13),
+             (dict(blocks=blocks_with(1, nodes={13: nd[:5] + [(0, -30001)] + nd[6:]})), 17 + 1 + 13),
+             (dict(blocks=blocks_with(1, mv=0x7F), raw={(1, 7): b'\x01' + bytes(OE - 1)}), 17 + 1 + 7)]
+    rig = DRig()
+    rig.load()
+    for kw, idx in cases:
+        body = meta() + gain_fis(range(6)) + offs(**kw)
+        rig.clear_log()
+        r = rig.write(body)
+        check(r == (S_BAD, struct.pack('<BH', 6, idx)) and not rig.ops(), 'rule index %d: %r' % (idx, r))
+        r2 = DRig(record(body, 1))
+        r2.load()
+        check(r2.ocs('REJ') & 0x40 and r2.ocs('OFF') == 0, 'index %d at load: REJ 0x%X OFF 0x%X'
+              % (idx, r2.ocs('REJ'), r2.ocs('OFF')))
+    edge = blocks_with(2, ext={0: (10, 32760)}, nodes={0: [(30000, -30000)] * 14, 8: [(-30000, 30000)] * 14})
+    r = rig.write(meta() + gain_fis(range(6)) + offs(edge, A=a_with(14, 0.5)))
+    check(r[0] == S_OK, 'the edges refused: %r' % (r,))
+    return True
+
+
+def a_grid():
+    """A values for o53: every node A[0..13] (the extent starts at 10 / 16 = 0.625, above A[14]), the
+    middle in s of every interval, one float32 step on either side of every interior node, and 0.625."""
+    A = [fr(a) for a in NODE_A]
+    out = [0.625]
+    for k in range(14):
+        out.append(A[k])
+        out.append(fr(1000.0 / ((1000.0 / A[k] + 1000.0 / A[k + 1]) / 2)))
+        if k:
+            out += [u2f(f2u(A[k]) + 1), u2f(f2u(A[k]) - 1)]
+    return [a for a in out if 0.625 <= a <= 2047.5]
+
+
+@case
+def o53_lookup_bit_exact_against_the_float32_model():
+    """The lookup, bit for bit (R8.8 o53 with R8b.6 items 3, 4; R8c.6 item 6): a record with every
+    table of every fi (node_vals within +-4000 units: |d| <= 0.004 at nodes 0..4, <= 0.04 below 620);
+    for fi 2 with the codes (0, 0, 0), (3, 4, 1), (7, 7, 3) and fi 5 with (5, 2, 2): A_V over a_grid
+    (every node, every interval middle, the float32 neighbours of every interior node, 0.625) with
+    A_I the grid reversed, and again with A_I the grid shifted by 7; V the reference (class 1) and I
+    the reference (class 3) alternately, sigma^2 20 / 30. Each call: OCS_GFL 0x51 (bits 0, 4, 6), s0 / s1,
+    OCS_MZN, OCS_MNU equal to OffsModel.gain32 bit for bit, and F within 1e-6 relative of the float64
+    zeta nu exp(-d_V + d_I) (1 +- b) (OffsModel.gain64)."""
+    blocks = r8_blocks()
+    model = OffsModel(blocks)
+    rig = DRig(record(r8_body(blocks), 1))
+    rig.load()
+    check(rig.ocs('OFREQ') == 0x3F, 'OFREQ 0x%X' % rig.ocs('OFREQ'))
+    for k in range(15):
+        check(rig.rd(OWN_OCAL + OCS['OSN'] + 4 * k) == f2u(model.osn[k]), 'OCS_OSN[%d]' % k)
+    for k in range(14):
+        check(rig.rd(OWN_OCAL + OCS['OIR'] + 4 * k) == f2u(model.oir[k]), 'OCS_OIR[%d]' % k)
+    g = a_grid()
+    runs = worst = 0
+    for fi, codes in ((2, (0, 0, 0)), (2, (3, 4, 1)), (2, (7, 7, 3)), (5, (5, 2, 2))):
+        for shift in (None, 7):
+            ai_list = g[::-1] if shift is None else g[shift:] + g[:shift]
+            for n, (av, ai) in enumerate(zip(g, ai_list)):
+                cls = 1 if n % 2 else 3
+                got = check_gain(rig, model, fi, codes, av, ai, 20.0, 30.0, cls, what='o53')
+                check(got[1] == 0x51, 'flags 0x%X' % got[1])
+                f64 = model.gain64(fi, *codes, fr(av), fr(ai), fr(20.0), fr(30.0), cls)
+                f32_ = complex(u2f(got[2]), u2f(got[3]))
+                rel = abs(f32_ - f64) / abs(f64)
+                worst = max(worst, rel)
+                check(rel <= 1e-6, 'F %r against float64 %r: %.3g relative' % (f32_, f64, rel))
+                runs += 1
+    NOTES.append('o53: %d calls, largest relative difference to float64 %.3g' % (runs, worst))
+    return True
+
+
+@case
+def o54_validity_and_the_one_rule():
+    """Validity (R8.5 item 3 tests 1..4, R8b.3 item 4, R8b.6 item 4; o54): fi 2 has valid bit 0 only plus c8 1
+    excluded (bit 5), mV without c5 5, mI without c6 6, the V entry c5 3 with the extent 3200 / 24000
+    (200 .. 1500 counts); fi 3 valid bits 0 and 1 (bias 0.5 V allowed). Expected from the model and the
+    rule of R8b.3: flags 0x21 | class bit 6, F = zeta nu (1 +- b) for A_V one 1 / 16 count below A_lo
+    (199.9375) and above A_hi (1500.0625), A_V NaN (N = 0), A_V 0 (with V the reference: b infinite, no
+    term), c5 5, c6 6, c8 1, bias 0.5 V at fi 2, bias 0.25 V; flags 0x11 | bit 6 at the edges 200.0 and
+    1500.0, at fi 2 with bias 0 and at fi 3 with bias 0.5 V; class 0 clears bit 6. ctl.s tab_bias holds
+    0.0 and 0.5 (the constants ocal.s compares with)."""
+    blocks = r8_blocks()
+    blocks[2] = offs_block(2, valid=1 | 1 << (4 + 1), mv=0xFF & ~(1 << 5), mi=0xFF & ~(1 << 6), ext={3: (3200, 24000)})
+    blocks[3] = offs_block(3, valid=3)
+    model = OffsModel(blocks)
+    rig = DRig(record(r8_body(blocks), 1))
+    rig.load()
+    tb = rig.rd(rig.s['tab_bias'], 8)
+    check(struct.unpack('<II', tb) == (0, BIAS05), 'ctl.s tab_bias %s' % tb.hex())
+    nan = float('nan')
+    runs = [((3, 2, 0), 199.9375, 900.0, 1, 0, 0x21), ((3, 2, 0), 200.0, 900.0, 1, 0, 0x11),
+            ((3, 2, 0), 1500.0625, 900.0, 1, 0, 0x21), ((3, 2, 0), 1500.0, 900.0, 1, 0, 0x11),
+            ((3, 2, 0), nan, 900.0, 3, 0, 0x21), ((3, 2, 0), 0.0, 900.0, 1, 0, 0x21),
+            ((5, 2, 0), 900.0, 900.0, 1, 0, 0x21), ((3, 6, 0), 900.0, 900.0, 1, 0, 0x21),
+            ((3, 2, 1), 900.0, 900.0, 1, 0, 0x21), ((3, 2, 0), 900.0, 900.0, 1, BIAS05, 0x21),
+            ((3, 2, 0), 900.0, 900.0, 1, 0x3E800000, 0x21), ((3, 2, 2), 900.0, 900.0, 1, 0, 0x11),
+            ((3, 2, 2), 900.0, 900.0, 0, 0, 0x11)]
+    for codes, av, ai, cls, bias, fl in runs:
+        got = check_gain(rig, model, 2, codes, av, ai, 400.0, 500.0, cls, bias, what='o54')
+        check(got[1] == fl | (cls & 1) << 6, 'flags 0x%X, expected 0x%X' % (got[1], fl | (cls & 1) << 6))
+    for bias, fl in ((BIAS05, 0x11), (0, 0x11), (0x3E800000, 0x21)):
+        got = check_gain(rig, model, 3, (3, 2, 0), 900.0, 900.0, 400.0, 500.0, 1, bias, what='o54 fi 3')
+        check(got[1] == fl | 0x40, 'fi 3 bias 0x%X: flags 0x%X' % (bias, got[1]))
+    return True
+
+
+@case
+def o55_id_1_record_bit_identical_to_7dd73bd():
+    """Id-1 record (R8.4 item 5, o55): with a record of META and GAIN only, ocal_gain of our build and of
+    the 7dd73bd build (OCAL_OLD) give the same r0, OCS_GFL, s0 / s1, OCS_MZN and OCS_MNU bits for every
+    fi and the codes (0, 0, 0), (3, 4, 1), (7, 7, 3), class bytes 0 .. 3, sigma^2 large and small; our
+    OCS_GFL has bits 4..6 clear."""
+    old = need_old()
+    body = meta() + gain_fis(range(6))
+    rigs = [DRig(record(body, 1)), DRig(record(body, 1), image=old)]
+    for r in rigs:
+        r.load()
+    n = 0
+    for fi in range(6):
+        for codes in ((0, 0, 0), (3, 4, 1), (7, 7, 3)):
+            for cls in range(4):
+                for sv, si in ((20.0, 30.0), (1e6, 1e7)):
+                    a, b = (gain_call(r, fi, codes, 900.0, 1100.0, sv, si, cls) for r in rigs)
+                    check(a == b and not a[1] & 0x70, 'fi %d codes %r class %d: ours %r, 7dd73bd %r' % (fi, codes, cls, a, b))
+                    n += 1
+    NOTES.append('o55: %d calls equal' % n)
+    return True
+
+
+@case
+def o56_r8_record_under_the_7dd73bd_build():
+    """Downgrade (R8.4 item 5, R8b.6 item 2, o56): an R8 record (META, GAIN of every fi, OFFS) in slot 0
+    under the 7dd73bd build (OCAL_OLD): the load returns, the record is active, present 0x43, rejected 0,
+    OF_SECT clear, gain frequencies 0x3F; ocal_gain returns at every fi with flags 1 and F = zeta nu
+    (OffsModel without id 6) bit for bit."""
+    old = need_old()
+    rig = DRig(record(r8_body(), 1), image=old)
+    rig.load()
+    i = info(rig)
+    check(i['slot'] == 0 and i['pres'] == 0x43 and i['rej'] == 0 and not i['flags'] & OF['SECT'] and i['gfreq'] == 0x3F,
+          '7dd73bd INFO %r' % i)
+    base = OffsModel({})
+    for fi in range(6):
+        for codes in ((0, 0, 0), (3, 4, 1), (7, 7, 3)):
+            check_gain(rig, base, fi, codes, 900.0, 1100.0, 20.0, 30.0, 1, what='7dd73bd')
+    return True
+
+
+@case
+def o57_info_byte_26_capability_monitor_and_byte_65():
+    """OCAL_INFO byte 26, MONITOR values, MEASURE byte 65, capability (R8.5 item 4, o57): an id 6 with valid
+    bit 0 at fi 0, 2 and 5 only (fi 1, 3, 4 valid 0, no tables): OCAL_INFO byte 26 0x25, byte 27 0. After a
+    covered reading at fi 2, ocal_mon_get gives s2 = OCS_MNU = |nu g_V| and s3 = OCS_MZN = |zeta g_I| (the
+    model's float32 bits) and r3 bit 0; ocal_meas_flags has bits 4 and 6 (0x51 & 0x73 of OCS_GFL); after an
+    uncovered one (c8 excluded is not used here: A_V above the extent) bits 5 and 6, s2 / s3 = |nu| / |zeta|.
+    At fi 1 (valid 0) flags 1 only. On the meter (Ctl): INFO's capability word 0x3FEFFFFF, bit 29 set."""
+    blocks = {fi: offs_block(fi) if fi in (0, 2, 5) else dict(valid=0, mv=0, mi=0, ent={}) for fi in range(6)}
+    model = OffsModel(blocks)
+    rig = DRig(record(r8_body(blocks), 1))
+    rig.load()
+    st, d = rig.handler('h_ocal_info')
+    check(st == S_OK and d[26] == 0x25 and d[27] == 0, 'OCAL_INFO bytes 26, 27: %s' % d[26:28].hex())
+    uc = rig.m.uc
+    for av, fl in ((900.0, 0x51), (2048.0, 0x61)):
+        got = check_gain(rig, model, 2, (3, 4, 1), av, 1100.0, 20.0, 30.0, 1, what='o57')
+        check(got[1] == fl, 'flags 0x%X' % got[1])
+        rig.call('ocal_mon_get')
+        s2, s3 = uc.reg_read(UC_ARM_REG_S2) & 0xFFFFFFFF, uc.reg_read(UC_ARM_REG_S3) & 0xFFFFFFFF
+        r3 = uc.reg_read(UC_ARM_REG_R3)
+        check(s2 == got[5] and s3 == got[4] and r3 & 1, 'ocal_mon_get s2 0x%X s3 0x%X r3 %d' % (s2, s3, r3))
+        mf = rig.call('ocal_meas_flags')
+        check(mf & 0x73 == fl & 0x73, 'ocal_meas_flags 0x%X' % mf)
+    got = check_gain(rig, model, 1, (3, 4, 1), 900.0, 1100.0, 20.0, 30.0, 1, what='o57 fi 1')
+    check(got[1] == 1, 'fi 1 flags 0x%X' % got[1])
+    ctl = Ctl(source=DutSource('R', 1000.0), patch=ocal_patch()).up()
+    caps = u32(ctl.ask_ok('INFO'), 1)
+    check(caps == 0x3FEFFFFF and caps & CAP_OCAL_OFFS == 1 << 29, 'capabilities 0x%X' % caps)
+    return True
+
+
+def _equ_sum(name, *paths):
+    """An .equ that is a sum of numbers and names (ctl.inc CT_END = 0xAA0 + BLK_SIZE)."""
+    text = ''.join(open(p).read() for p in paths)
+    m = re.search(r'^\s*\.equ\s+%s,\s*([^@\n]+)' % name, text, re.M)
+    check(m is not None, '%s not defined' % name)
+    total = 0
+    for t in m.group(1).split('+'):
+        t = t.strip()
+        total += int(t, 0) if re.fullmatch(r'0x[0-9A-Fa-f]+|\d+', t) else _equ_sum(t, *paths)
+    return total
+
+
+@case
+def o58_layout_and_what_a_session_never_touches():
+    """Layout (R8b.6 item 2, R8c.3 items 1, 5; o58): own.inc O_OCAL 0x4F00 and OCAL_SIZE 0xCE0 (7dd73bd's
+    layout), OCAL_STG 0x2001E000, OCAL_STG_SIZE 0x1FE0 (header 0x40 + BODY_MAX 0x1FA0), the buffer at or
+    above OWN_RAM + OWN_RAM_SIZE and ending at or below BOOT_PREV 0x2001FFE8; ctl.inc CT_END <= CTL_SIZE;
+    ocal.s's id-6 words end at 0x374 <= OCAL_SIZE. A DRig session (the 8080-byte write, OCAL_INFO,
+    OCAL_READ of the whole record, a rollback, a load): no store by any code to 0x2000057C..0x2000118F, every
+    flash operation in the OCAL slots, no store at 0x2001FFE0..0x2001FFFF, every store to the staging buffer
+    by h_ocal_write or ocal_commit, and the vendor calibration RAM, the settings copies and the record
+    pages unchanged."""
+    ctl_inc = os.path.join(OWN, 'ctl.inc')
+    check(_equ('O_OCAL', INC) == 0x4F00 and OCAL_SIZE == 0xCE0, 'O_OCAL / OCAL_SIZE moved')
+    check(STG == 0x2001E000 and STG_SIZE == 0x40 + BODY_MAX, 'OCAL_STG 0x%X size 0x%X' % (STG, STG_SIZE))
+    check(STG >= OWN_RAM + _equ('OWN_RAM_SIZE', INC) and STG + STG_SIZE <= BOOT_PREV == 0x2001FFE8,
+          'the staging buffer overlaps our RAM or BOOT_PREV')
+    check(_equ_sum('CT_END', ctl_inc, INC) <= _equ('CTL_SIZE', INC), 'CT_END above CTL_SIZE')
+    check(_equ('OCS_OEND', os.path.join(OWN, 'ocal.s')) == 0x374 <= OCAL_SIZE, 'OCS_OEND')
+    rig = DRig()
+    rig.load()
+    keep = rig.keep()
+    cal0 = rig.rd(0x2000057C, 0x1190 - 0x57C)
+    cal_st, stg = [], staging_watch(rig)
+    rig.m.uc.hook_add(UC_HOOK_MEM_WRITE, lambda uc, acc, ad, s, v, u: cal_st.append((uc.reg_read(UC_ARM_REG_PC), ad)),
+                      begin=0x2000057C, end=0x2000118F)
+    rig.clear_log()
+    check(rig.write(r8_body(extra=FULL_EXTRA))[0] == S_OK, 'write')
+    info(rig)
+    for off in range(0, 0x40 + 8080, 256):
+        check(rig.handler('h_ocal_read', struct.pack('<BHH', 0, off, 256))[0] == S_OK, 'OCAL_READ at %d' % off)
+    check(rig.handler('h_ocal_rollback', OK2 + b'\x00')[0] == S_OK, 'rollback')
+    rig.load()
+    wr = writer_ranges()
+    check(not cal_st and rig.rd(0x2000057C, 0x1190 - 0x57C) == cal0, 'stores to the vendor calibration RAM: %r'
+          % ['0x%08X->0x%08X' % x for x in cal_st[:4]])
+    check_ops_in_area(rig, 'o58')
+    check(stg and not [x for x in stg if x[1] + x[2] > STG + STG_SIZE], 'stores at 0x2001FFE0..: %r'
+          % [x for x in stg if x[1] + x[2] > STG + STG_SIZE][:4])
+    check(not [x for x in stg if not any(lo <= x[0] < hi for lo, hi in wr)], 'staging stores by other code: %r'
+          % ['0x%08X->0x%08X' % x[:2] for x in stg if not any(lo <= x[0] < hi for lo, hi in wr)][:4])
+    k2 = rig.keep()
+    check(k2[0] == keep[0] and k2[1] == keep[1] and k2[2] == keep[2], 'settings copies or record pages changed')
+    return True
+
+
+@case
+def o59_instructions_of_ocal_gain_with_id_6():
+    """Cost (R8.8 o59, R8b.6 item 3): instructions executed by one ocal_gain call (with its callees) on a
+    covered reading of fi 2 with id 6 in use, counted by a code hook over the image: at most 500 (the
+    design's bound, R8.8 o59 as raised for R3: about 3.5 us per published window at 144 MHz). The counts of an uncovered (bit 5) and of an id-1-only reading are noted."""
+    blocks = r8_blocks()
+    model = OffsModel(blocks)
+    rig = DRig(record(r8_body(blocks), 1))
+    rig.load()
+    counts = {}
+    for what, av in (('covered', 900.0), ('bit 5', 2048.0)):
+        n = [0]
+        h = rig.m.uc.hook_add(UC_HOOK_CODE, lambda uc, a, s, u: n.__setitem__(0, n[0] + 1), begin=APP, end=OCAL_BASE - 1)
+        got = check_gain(rig, model, 2, (3, 4, 1), av, 1100.0, 20.0, 30.0, 3, what='o59')
+        rig.m.uc.hook_del(h)
+        counts[what] = (n[0], got[1])
+    ref = DRig(record(meta() + gain_fis(range(6)), 1))
+    ref.load()
+    n = [0]
+    h = ref.m.uc.hook_add(UC_HOOK_CODE, lambda uc, a, s, u: n.__setitem__(0, n[0] + 1), begin=APP, end=OCAL_BASE - 1)
+    gain_call(ref, 2, (3, 4, 1), 900.0, 1100.0, 20.0, 30.0, 3)
+    ref.m.uc.hook_del(h)
+    counts['id 1 only'] = (n[0], ref.ocs('GFL'))
+    NOTES.append('o59: instructions per ocal_gain call %r' % counts)
+    check(counts['covered'][1] == 0x51 and counts['covered'][0] <= 500, 'covered reading: %d instructions (bound 500)'
+          % counts['covered'][0])
+    return True
+
+
+@case
+def o60_rollback_to_an_id_1_record_and_to_none():
+    """Rollback (R8.5 item 2, R8a S13, o60): slot 0 an id-1 record (sequence 1), slot 1 an R8 record
+    (sequence 2, active, OCS_OFF set). OCAL_ROLLBACK mode 0: slot 0 active, the words 0x2E0..0x373 all 0
+    (OCS_OFF, OCS_OFREQ, the reserved words, OCS_OSN, OCS_OIR), OCS_TMAX and OCS_GFREQ as with the id-1
+    record alone, and ocal_gain bit-identical to a rig with only that record (o55's quantities, every
+    fi); mode 0 again: no record active, the words 0, ocal_gain flags 0."""
+    id1 = meta() + gain_fis(range(6))
+    rig = DRig(record(id1, 1), record(r8_body(), 2))
+    rig.load()
+    check(rig.ocs('ACT') == 1 and rig.ocs('OFF') != 0 and rig.ocs('OFREQ') == 0x3F, 'R8 record not in use')
+    alone = DRig(record(id1, 1))
+    alone.load()
+
+    def words(r):
+        return r.rd(OWN_OCAL + OCS['OFF'], OCS['OEND'] - OCS['OFF'])
+    check(rig.handler('h_ocal_rollback', OK2 + b'\x00')[0] == S_OK, 'rollback 1')
+    check(rig.ocs('ACT') == 0 and words(rig) == bytes(OCS['OEND'] - OCS['OFF']), 'after rollback 1: ACT %d, words %s'
+          % (rig.ocs('ACT'), words(rig).hex()))
+    for k in ('TMAX', 'GFREQ'):
+        check(rig.ocs(k) == alone.ocs(k), '%s 0x%X, id-1 record alone 0x%X' % (k, rig.ocs(k), alone.ocs(k)))
+    for fi in range(6):
+        for codes in ((0, 0, 0), (3, 4, 1), (7, 7, 3)):
+            a, b = gain_call(rig, fi, codes, 900.0, 1100.0, 20.0, 30.0, 3), gain_call(alone, fi, codes, 900.0, 1100.0,
+                                                                                     20.0, 30.0, 3)
+            check(a == b, 'fi %d %r: %r, id-1 record alone %r' % (fi, codes, a, b))
+    check(rig.handler('h_ocal_rollback', OK2 + b'\x00')[0] == S_OK, 'rollback 2')
+    check(rig.ocs('ACT') == 0xFF and words(rig) == bytes(OCS['OEND'] - OCS['OFF']), 'after rollback 2')
+    check(gain_call(rig, 2, (3, 4, 1), 900.0, 1100.0)[:2] == (0, 0), 'gain with no record')
+    return True
+
+
+@case
+def o61_short_open_crc_with_id_6():
+    """Short / open CRC (R8.5 item 5, o61): after a write of an R8 body OF_RETAKE is set (stored CRC = the
+    current one); a new short entry clears it. A write with the same GAIN and OFFS and a CLIP added keeps
+    the stored CRC (OF_RETAKE stays clear); one node of OFFS changed: the CRC of now (OF_RETAKE set); after
+    another new short, the OFFS removed (GAIN the same): the CRC of now (set again)."""
+    rig = DRig()
+    rig.load()
+    check(rig.write(r8_body())[0] == S_OK, 'R8 write')
+    check(rig.call('ocal_flags') & OF['RETAKE'], 'OF_RETAKE not set after the write')
+    short_entry(rig, 0.25)
+    check(not rig.call('ocal_flags') & OF['RETAKE'], 'OF_RETAKE not cleared by a new short')
+    cl = clip({(0, 0): (100, 4000)})
+    check(rig.write(meta() + gain_fis(range(6)) + cl + offs(r8_blocks()))[0] == S_OK, 'same GAIN / OFFS + CLIP')
+    check(not rig.call('ocal_flags') & OF['RETAKE'], 'the stored CRC was not kept')
+    blocks = r8_blocks()
+    lo, hi, nd = blocks[2]['ent'][0]
+    blocks[2]['ent'][0] = (lo, hi, [(nd[0][0] + 1, nd[0][1])] + nd[1:])
+    check(rig.write(meta() + gain_fis(range(6)) + cl + offs(blocks))[0] == S_OK, 'OFFS changed')
+    check(rig.call('ocal_flags') & OF['RETAKE'], 'a changed OFFS kept the old CRC')
+    short_entry(rig, 0.5)
+    check(rig.write(meta() + gain_fis(range(6)) + cl)[0] == S_OK, 'OFFS removed')
+    check(rig.call('ocal_flags') & OF['RETAKE'], 'a removed OFFS kept the old CRC')
+    return True
+
+
+@case
+def o62_stale_staging_bytes_after_a_reset():
+    """Stale staging bytes (R8b.6 items 2, 4; o62): the buffer is not cleared at a start. With an R8 body
+    and a header left in it (written into the model's RAM at 0x2001E000; OCS_XON 0 as after own_start):
+    a chunk at offset 480 -> status 2; the last chunk alone -> status 2; a transfer of SMALL carrying the
+    stale body's CRC -> status 7; no flash operation in any of them; then SMALL with its CRC -> status 0,
+    and the active record is SMALL (length 0x40 + 192, body equal)."""
+    stale = r8_body()
+    rig = DRig()
+    rig.load()
+    rig.wr(STG, record(stale, 7)[:0x40] + stale)
+    check(rig.ocs('XON') == 0, 'XON after the load')
+    rig.clear_log()
+    crc = zlib.crc32(stale)
+    r = rig.handler('h_ocal_write', OK2 + struct.pack('<HHI', 480, len(stale), crc) + stale[480:960])
+    check(r == (S_BAD, b''), 'chunk at 480 without chunk 0: %r' % (r,))
+    r = rig.handler('h_ocal_write', OK2 + struct.pack('<HHI', len(stale) - 8, len(stale), crc) + stale[-8:])
+    check(r == (S_BAD, b''), 'last chunk alone: %r' % (r,))
+    r = rig.write(SMALL, crc=crc)
+    check(r == (S_XCRC, b'') and not rig.ops(), 'SMALL with the stale CRC: %r, %d operations' % (r, len(rig.ops())))
+    check(rig.write(SMALL) == (S_OK, struct.pack('<BBI', 0, 0, 1)), 'SMALL')
+    s0 = rig.slot(0)
+    check(u32(s0, 8) == 0x40 + len(SMALL) and s0[0x40:0x40 + len(SMALL)] == SMALL and rig.ocs('OFF') == 0,
+          'record after the stale bytes: length %d' % u32(s0, 8))
+    return True
+
+
+@case
+def o63_reference_term():
+    """Reference-channel term (R8c.4 item 2, o63; b = sigma_ref^2 (1000 / A_ref)^2 1e-6 / 64): bit for bit
+    against the model with V the reference (class 1) and I the reference (class 3), sigma^2 5e4 / 5e5 (b
+    about 1e-3 / 7e-3), on a covered reading (flags 0x51) and an uncovered one (bias 0.25 V, flags 0x61);
+    b above 1 / 16 (sigma^2 1e7 on the reference): no term, F equal to the call with sigma^2 0 (b = 0)
+    bit for bit; a fi without id 6 (fi 4, valid 0): flags 1 and F equal for every class and sigma^2 (the
+    id-1 path is unchanged)."""
+    blocks = r8_blocks()
+    blocks[4] = dict(valid=0, mv=0, mi=0, ent={})
+    model = OffsModel(blocks)
+    rig = DRig(record(r8_body(blocks), 1))
+    rig.load()
+    for bias, fl in ((0, 0x51), (0x3E800000, 0x61)):
+        for cls in (1, 3):
+            check_gain(rig, model, 2, (3, 4, 1), 900.0, 1100.0, 5e4, 5e5, cls, bias, what='o63')
+            big = check_gain(rig, model, 2, (3, 4, 1), 900.0, 1100.0, 1e7, 1e7, cls, bias, what='o63 b > 1/16')
+            zero = gain_call(rig, 2, (3, 4, 1), 900.0, 1100.0, 0.0, 0.0, cls, bias)
+            check(big[1] == fl and big[2:4] == zero[2:4], 'b > 1/16: %r, sigma^2 0: %r' % (big, zero))
+    first = None
+    for cls in range(4):
+        for sv, si in ((0.0, 0.0), (5e4, 5e5)):
+            got = check_gain(rig, model, 4, (3, 4, 1), 900.0, 1100.0, sv, si, cls, what='o63 fi 4')
+            first = first or got
+            check(got == first and got[1] == 1, 'fi 4 class %d: %r, first %r' % (cls, got, first))
+    return True
+
+
+@case
+def o64_staging_write_watch_on_the_meter():
+    """Staging write watch (R8c.3 item 4, o64; in this suite; meter_model.py has no such watch yet): Ctl from
+    reset (start, 2 s of measurement on a 1 kohm resistor), then OCAL_WRITE of an R8 body over USB, OCAL_INFO,
+    OCAL_ROLLBACK 0, 1 s more: every store to the staging buffer 0x2001E000..0x2001FFDF comes from h_ocal_write
+    or ocal_commit, at least one store (the write was staged); no function of ocal.s stores at 0x2001FFE0 or
+    above (the no-init words there, BOOT_PREV / BOOT_PROG / FAULT_FLAG .. RESULT_WORD, belong to the start
+    chain: own_reset and the progress stores write them at every start, own.inc 163-171); OCAL_INFO byte 26
+    0x3F after the write."""
+    wr = writer_ranges()
+    fr = func_ranges(nm(OWN_ELF))
+    ocal_fns = [fr[n] for n in fr if n.startswith('ocal_') or n.startswith('h_ocal_')]
+    rig = Ctl(source=DutSource('R', 1000.0), patch=ocal_patch())
+    allw = staging_watch(rig)
+    rig.up()
+    rig.run(2.0)
+    stg = [x for x in allw if x[1] < STG + STG_SIZE]
+    check(not stg, 'staging stores before any OCAL_WRITE: %r' % ['0x%08X->0x%08X' % x[:2] for x in stg[:4]])
+    body = r8_body()
+    crc = zlib.crc32(body)
+    for off in range(0, len(body), 480):
+        st, _ = rig.ask('OCAL_WRITE', OK2 + struct.pack('<HHI', off, len(body), crc) + body[off:off + 480], timeout=T_COMMIT)
+        check(st == S_OK, 'OCAL_WRITE at %d: %d' % (off, st))
+    d = rig.ask_ok('OCAL_INFO', size=64)
+    check(d[26] == 0x3F, 'OCAL_INFO byte 26 0x%02X' % d[26])
+    check(rig.ask('OCAL_ROLLBACK', OK2 + b'\x00', timeout=T_COMMIT)[0] == S_OK, 'rollback')
+    rig.run(1.0)
+    stg = [x for x in allw if x[1] < STG + STG_SIZE]
+    bad = [x for x in stg if not any(lo <= x[0] < hi for lo, hi in wr) or x[1] + x[2] > STG + STG_SIZE]
+    check(stg and not bad, '%d staging stores, outside the rule: %r' % (len(stg), ['0x%08X->0x%08X' % x[:2] for x in bad[:4]]))
+    above = [x for x in allw if x[1] >= STG + STG_SIZE and any(lo <= x[0] < hi for lo, hi in ocal_fns)]
+    check(not above, 'ocal.s stores at 0x2001FFE0 or above: %r' % ['0x%08X->0x%08X' % x[:2] for x in above[:4]])
+    return True
+
+
+@case
+def o65_body_max_edge():
+    """BODY_MAX edge (R8c.3 item 2, o65): a write of total BODY_MAX 0x1FA0 (META and an unknown id 7 filling
+    it) in chunks of 480: status 0, the highest byte stored is 0x2001FFDF, nothing at 0x2001FFE0..0x2001FFFF,
+    the record 0x1FE0 bytes; total BODY_MAX + 4: status 2 and no store to the buffer; a chunk with offset +
+    chunk beyond its total: status 2 and no store."""
+    body = meta() + section(7, bytes(BODY_MAX - 36 - 4))
+    check(len(body) == BODY_MAX, 'body %d' % len(body))
+    rig = DRig()
+    rig.load()
+    stg = staging_watch(rig)
+    check(rig.write(body) == (S_OK, struct.pack('<BBI', 0, 0, 1)), 'BODY_MAX write')
+    top = max(a + s - 1 for _, a, s in stg)
+    check(top == 0x2001FFDF, 'highest staged byte 0x%08X' % top)
+    check(u32(rig.slot(0), 8) == 0x1FE0, 'record length %d' % u32(rig.slot(0), 8))
+    del stg[:]
+    r = rig.handler('h_ocal_write', OK2 + struct.pack('<HHI', 0, BODY_MAX + 4, 0) + bytes(480))
+    check(r == (S_BAD, b'') and not stg, 'total BODY_MAX + 4: %r, %d stores' % (r, len(stg)))
+    check(rig.handler('h_ocal_write', OK2 + struct.pack('<HHI', 0, 960, 0) + bytes(480))[0] == S_OK, 'chunk 0 of 960')
+    del stg[:]
+    r = rig.handler('h_ocal_write', OK2 + struct.pack('<HHI', 480, 960, 0) + bytes(484))
+    check(r == (S_BAD, b'') and not stg, 'offset + chunk > total: %r, %d stores' % (r, len(stg)))
+    return True
+
+
+@case
+def o66_the_7dd73bd_build_refuses_the_large_body():
+    """Downgrade write (R8b.6 item 2, R8c.8 o66): the 7dd73bd build (OCAL_OLD) with an id-1 record active:
+    the 8080-byte R8 body's first chunk -> status 2 with no data (total above its 0x9C0), no flash
+    operation, the active record (slot 0, sequence 1) unchanged."""
+    old = need_old()
+    rig = DRig(record(meta() + gain_fis(range(6)), 1), image=old)
+    rig.load()
+    rig.clear_log()
+    r = rig.write(r8_body(extra=FULL_EXTRA))
+    check(r == (S_BAD, b'') and not rig.ops(), '7dd73bd: %r, %d operations' % (r, len(rig.ops())))
+    check(rig.ocs('ACT') == 0 and rig.ocs('ASEQ') == 1, 'active record changed')
+    return True
+
+
+@case
+def o67_byte_65_bit_6_class_and_the_class_byte():
+    """Byte 65 bit 6 (R8c.6 item 5, o67): the class of the published window, copied by ocal_gain: class 1 ->
+    bit 6; a window closing under hold changes the raw record's class byte but runs no ocal_gain (meas.s
+    meas_publish), modelled by writing class 0 there: ocal_meas_flags keeps bit 6; the next publish with
+    class 0 clears it; class 2 / 3 (I the reference) as class 0 / 1; a fi without id 6 never has it. On
+    the meter (Ctl, 1 kohm, 3 s): at every window close the raw record's class byte is MO_CLS | 2 when
+    MO_REF is 8 (I), checked at the next close."""
+    blocks = r8_blocks()
+    blocks[4] = dict(valid=0, mv=0, mi=0, ent={})
+    model = OffsModel(blocks)
+    rig = DRig(record(r8_body(blocks), 1))
+    rig.load()
+    check(check_gain(rig, model, 2, (3, 4, 1), 900.0, 1100.0, cls=1)[1] & 0x40, 'class 1: bit 6 clear')
+    rig.wr(OWN_OCAL + OCS['RAW'] + 22, bytes((0,)))
+    check(rig.call('ocal_meas_flags') & 0x40, 'bit 6 lost across a held close')
+    check(not check_gain(rig, model, 2, (3, 4, 1), 900.0, 1100.0, cls=0)[1] & 0x40, 'class 0: bit 6 set')
+    check(not rig.call('ocal_meas_flags') & 0x40, 'byte 65 bit 6 after class 0')
+    for cls, b6 in ((2, 0), (3, 0x40)):
+        check(check_gain(rig, model, 2, (3, 4, 1), 900.0, 1100.0, cls=cls)[1] & 0x40 == b6, 'class %d' % cls)
+    check(not check_gain(rig, model, 4, (3, 4, 1), 900.0, 1100.0, cls=1)[1] & 0x40, 'fi without id 6: bit 6')
+    ctl = Ctl(source=DutSource('R', 1000.0), patch=ocal_patch())
+    seen, bad = [], []
+
+    def at_raw(uc, a, size, user):
+        b = bytes(uc.mem_read(OWN_MEAS + 0x30, 0x1C))
+        cls, ref = u32(b, 0), u32(b, 0x18)
+        if seen:
+            got = bytes(uc.mem_read(OWN_OCAL + OCS['RAW'] + 22, 1))[0]
+            if got != seen[-1]:
+                bad.append((got, seen[-1]))
+        seen.append(cls | (2 if ref == 8 else 0))
+    a = ctl.s['meas_publish'] & ~1
+    ctl.m.uc.hook_add(UC_HOOK_CODE, at_raw, begin=a, end=a)
+    ctl.up()
+    ctl.run(3.0)
+    check(len(seen) >= 3 and not bad, '%d closes, class bytes against MO_CLS / MO_REF: %r' % (len(seen), bad[:4]))
+    return True
+
+
+@case
+def o68_node_scales_and_the_v7_series():
+    """Node scales and the series (R8c.6 item 6, R8c.8 o68): V entry c5 0 with stored index 4 (node 5, A 310,
+    1e-5 units) at re 30000 and stored index 3 (node 4, A 620, 1e-6 units) at re 30000; I entry c6 0 with
+    stored index 4 at re -30000, im 30000; every other node 0. A_V 310 -> d_V 0.3, A_V 620 -> d_V 0.03,
+    A_I 310 -> d_I -0.3 + 0.3i: F bit for bit against the model, and F within 1e-6 relative of zeta nu
+    exp(-d_V + d_I) with the exact exponential. The design's "within 1e-8 of double" cannot hold for a
+    float32 result (one float32 rounding is 5.96e-8 relative), so it is checked on the series itself in
+    float64: 1 + v + .. + v^7 / 7! within 1e-8 relative of exp(v) at v = +0.3 and -0.3 (R8c.6 item 6's
+    real arguments; at the complex -0.3 + 0.3i the truncation |v|^8 / 8! is 2.6e-8, inside the 1e-6
+    bound of F only)."""
+    z14 = [(0, 0)] * 14
+    nv = list(z14)
+    nv[4], nv[3] = (30000, 0), (30000, 0)
+    ni = list(z14)
+    ni[4] = (-30000, 30000)
+    blocks = r8_blocks()
+    blocks[2] = offs_block(2, mv=1, mi=1, nodes={0: nv, 8: ni})
+    model = OffsModel(blocks)
+    rig = DRig(record(r8_body(blocks), 1))
+    rig.load()
+    z, n = c32(ZETA8[cell_bit(0, 0)]), c32(NU8[0])
+    for av, ai, dv, di in ((310.0, 1141.0, 0.3, 0j), (620.0, 1141.0, 0.03, 0j), (1141.0, 310.0, 0.0, -0.3 + 0.3j)):
+        got = check_gain(rig, model, 2, (0, 0, 0), av, ai, 0.0, 0.0, 1, what='o68')
+        f = complex(u2f(got[2]), u2f(got[3]))
+        exact = z * n * cmath.exp(-dv + di)
+        check(abs(f / exact - 1) <= 1e-6, 'A_V %r A_I %r: F %r, exact %r (%.3g)' % (av, ai, f, exact, abs(f / exact - 1)))
+    for v in (0.3, -0.3):
+        ser = sum(v ** k / math.factorial(k) for k in range(8))
+        check(abs(ser / math.exp(v) - 1) <= 1e-8, 'series at %r: %.3g' % (v, abs(ser / math.exp(v) - 1)))
     return True
 
 

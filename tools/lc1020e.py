@@ -100,6 +100,181 @@ CAP_OCAL = 26
 # OCAL_RAW bytes 60..63 = the amplitude in use, flags bit 2 = a clamped DAC table.
 CAP_OLEVEL = 28
 RAW_DCLAMP = 0x04
+# Capability bit 29: section 6 OFFS, the amplitude tables d of the gain correction (OWN_CAL_DESIGN
+# revision 8 / 8b / 8c): OCAL_INFO byte 26 = the frequencies whose id-6 block has valid bit 0, MEASURE
+# byte 65 bits 4 / 5 / 6, OCAL_RAW class byte bit 1, OCAL_WRITE bodies up to BODY_MAX.
+CAP_OCAL_OFFS = 29
+BODY_MAX = 0x1FA0           # staging 0x2001E000: header 0x40 + body 0x1FA0, ending at 0x2001FFDF
+BODY_MAX_OLD = 0x9C0        # firmware before bit 29
+# MEASURE byte 65 (capability bit 26; bits 4 .. 6 with bit 29)
+MEAS_GAIN, MEAS_GAIN_CELL, MEAS_LOCK, MEAS_RETAKE = 0x01, 0x02, 0x04, 0x08
+MEAS_OFFS = 0x10            # the amplitude correction d applied to this result
+MEAS_OFFS_OUT = 0x20        # id 6 covers the frequency, not this reading (zeta nu only)
+MEAS_CLASS = 0x40           # the class of the published window (RW_CLS bit 0): 1 resolved, 0 noise-limited
+MEAS_OCAL_NAMES = {MEAS_GAIN: 'gain applied', MEAS_GAIN_CELL: 'GAIN for the frequency, not this cell',
+                   MEAS_LOCK: 'lock', MEAS_RETAKE: 'retake short/open', MEAS_OFFS: 'amplitude correction applied',
+                   MEAS_OFFS_OUT: 'id 6 covers the frequency, not this reading',
+                   MEAS_CLASS: 'published window resolved'}
+# OCAL_RAW class byte (byte 22): bit 0 the class (0 noise-limited, 1 resolved), bit 1 (bit 29) the
+# reference channel of the window's rotation is I (meas.s MO_REF); bit 1 clear: V (or older firmware)
+RAW_CLASS, RAW_REF_I = 0x01, 0x02
+
+# Record (PROTOCOL.md 16.1) and section 6 OFFS (OWN_CAL_DESIGN R8b.6 item 1, R8c.6 item 6)
+REC_MAGIC = 0x4C41434F
+REC_HDR = 0x40
+SID_META, SID_GAIN, SID_CLIP, SID_SETTLE, SID_MONITOR, SID_BIAS, SID_OFFS = 0, 1, 2, 3, 4, 5, 6
+SEC_LENS = {SID_META: 32, SID_GAIN: 1992, SID_CLIP: 64, SID_SETTLE: 84, SID_MONITOR: 28, SID_BIAS: 4,
+            SID_OFFS: 5848}
+OFFS_NODES = (2047.5, 1968.0, 1141.0, 803.0, 620.0) + tuple(620.0 / 2 ** k for k in range(1, 11))
+OFFS_K = 15
+OFFS_GAUGE = 2              # node 1141: 0 in every table, not stored
+OFFS_HDR = 64               # u8 K, u8 gauge index, u16 0, f32 A[0 .. 14]
+OFFS_ENTRY = 60             # u16 A_lo, u16 A_hi (1 / 16 count), 14 x (re i16, im i16)
+OFFS_BLOCK = 4 + 16 * OFFS_ENTRY       # 964: u8 valid, u8 mV, u8 mI, u8 0, V entries c5 0..7, I entries c6 0..7
+OFFS_LEN = OFFS_HDR + 6 * OFFS_BLOCK   # 5848
+OFFS_LIM = 30000            # |re|, |im| of every stored node
+OFFS_STORED = tuple(k for k in range(OFFS_K) if k != OFFS_GAUGE)  # node index of stored slot 0 .. 13
+
+
+def offs_unit(k):
+    """Unit of node k's stored integers: 1e-6 for the nodes 2047.5 .. 620 (k <= 4), 1e-5 below."""
+    return 1e-6 if k <= 4 else 1e-5
+
+
+def offs_header():
+    """The 64-byte id-6 header of this format."""
+    return struct.pack('<BBH', OFFS_K, OFFS_GAUGE, 0) + struct.pack('<15f', *OFFS_NODES)
+
+
+def offs_block(valid=0, mv=0, mi=0, entries=None):
+    """One frequency's 964-byte id-6 block. entries: {('V', c5) or ('I', c6): (a_lo16, a_hi16, nodes)}
+    with nodes a list of 15 (re, im) integer pairs in the units of offs_unit (node 2 must be (0, 0)),
+    for every set mask bit; the entries without a mask bit are written 0."""
+    out = struct.pack('<BBBB', valid, mv, mi, 0)
+    entries = entries or {}
+    for ch, mask in (('V', mv), ('I', mi)):
+        for c in range(8):
+            if not (mask >> c) & 1:
+                out += b'\0' * OFFS_ENTRY
+                continue
+            lo, hi, nodes = entries[(ch, c)]
+            if tuple(nodes[OFFS_GAUGE]) != (0, 0):
+                raise ValueError('id 6 %s%d: the gauge node is not 0' % (ch, c))
+            out += struct.pack('<HH', lo, hi)
+            for k in OFFS_STORED:
+                out += struct.pack('<hh', int(nodes[k][0]), int(nodes[k][1]))
+    if len(out) != OFFS_BLOCK:
+        raise ValueError('id 6 block of %d bytes' % len(out))
+    return out
+
+
+def offs_unpack(body):
+    """The id-6 body as a dict: k, gauge, pad, nodes (15 floats), blocks [6 x {valid, mv, mi, pad,
+    entries {(ch, c): (a_lo16, a_hi16, [15 (re, im)])}, raw}] (entries for every code; node 2 (0, 0))."""
+    if len(body) != OFFS_LEN:
+        raise ValueError('id 6 body of %d bytes, %d expected' % (len(body), OFFS_LEN))
+    k, g, pad = struct.unpack_from('<BBH', body, 0)
+    nodes = struct.unpack_from('<15f', body, 4)
+    blocks = []
+    for fi in range(6):
+        b = OFFS_HDR + fi * OFFS_BLOCK
+        valid, mv, mi, p = struct.unpack_from('<BBBB', body, b)
+        ent = {}
+        for e in range(16):
+            o = b + 4 + e * OFFS_ENTRY
+            lo, hi = struct.unpack_from('<HH', body, o)
+            st = struct.unpack_from('<28h', body, o + 4)
+            nd = [None] * OFFS_K
+            for s, kk in enumerate(OFFS_STORED):
+                nd[kk] = (st[2 * s], st[2 * s + 1])
+            nd[OFFS_GAUGE] = (0, 0)
+            ent[('V' if e < 8 else 'I', e % 8)] = (lo, hi, nd)
+        blocks.append({'valid': valid, 'mv': mv, 'mi': mi, 'pad': p, 'entries': ent,
+                       'raw': bytes(body[b:b + OFFS_BLOCK])})
+    return {'k': k, 'gauge': g, 'pad': pad, 'nodes': nodes, 'blocks': blocks}
+
+
+def offs_validate(body):
+    """The value rules of id 6 (OWN_CAL_DESIGN R8.4 item 3 as R8b.6 item 2): returns None or the
+    status-2 entry index the meter gives (0xFFFA the header; 17 fi + k, k 0 the four bytes, 1 + c V
+    entry c, 9 + c I entry c)."""
+    d = offs_unpack(body)
+    a = d['nodes']
+    if (d['k'] != OFFS_K or d['gauge'] != OFFS_GAUGE or d['pad'] != 0 or a[OFFS_GAUGE] != 1141.0
+            or not all(x == x and abs(x) != float('inf') for x in a) or not a[0] <= 2047.5
+            or not all(a[i] > a[i + 1] for i in range(OFFS_K - 1)) or not a[OFFS_K - 1] >= 0.5):
+        return 0xFFFA
+    lo_min, hi_max = 16.0 * a[OFFS_K - 1], 16.0 * a[0]
+    for fi, b in enumerate(d['blocks']):
+        v = b['valid']
+        if (v & 0x0C) or b['pad'] or ((v & 2) and not v & 1) or (not v & 1 and (b['mv'] or b['mi'])):
+            return 17 * fi
+        raw = b['raw']
+        for e in range(16):
+            ch, c = ('V' if e < 8 else 'I'), e % 8
+            mask = b['mv'] if ch == 'V' else b['mi']
+            o = 4 + e * OFFS_ENTRY
+            if not (mask >> c) & 1:
+                if any(raw[o:o + OFFS_ENTRY]):
+                    return 17 * fi + 1 + e
+                continue
+            lo, hi, nd = b['entries'][(ch, c)]
+            if not (lo_min <= lo < hi <= hi_max):
+                return 17 * fi + 1 + e
+            if any(abs(re) > OFFS_LIM or abs(im) > OFFS_LIM for re, im in nd):
+                return 17 * fi + 1 + e
+    return None
+
+
+def offs_cross_ok(offs_body, gain_body):
+    """The cross-mask rule (R8.4 item 2): every mV bit c5 at fi needs the id-1 nu magnitude and phase
+    bits of c5 at fi; every mI bit c6 some zeta[c8][c6] with both bits at fi. gain_body: the 1992 bytes
+    of id 1. Returns None or (fi, 'V' / 'I', code) of the first breach."""
+    d = offs_unpack(offs_body)
+    for fi, b in enumerate(d['blocks']):
+        zm, zp, nm, npa = struct.unpack_from('<IIBB', gain_body, fi * 332)
+        for c in range(8):
+            if (b['mv'] >> c) & 1 and not ((nm >> c) & 1 and (npa >> c) & 1):
+                return (fi, 'V', c)
+            if (b['mi'] >> c) & 1 and not any((zm >> (8 * c8 + c)) & 1 and (zp >> (8 * c8 + c)) & 1
+                                              for c8 in range(4)):
+                return (fi, 'I', c)
+    return None
+
+
+def parse_record(data):
+    """A record (header + body, PROTOCOL.md 16.1) as (header dict, [(id, body bytes)]): the header
+    fields magic, format, hsize, length, sequence, uid (12 bytes), socrc, revoke, crc, crc_ok. A
+    structure fault of the header or the section walk raises ValueError."""
+    if len(data) < REC_HDR:
+        raise ValueError('record of %d bytes' % len(data))
+    magic, fmt, hsize, length, seq = struct.unpack_from('<IHHII', data, 0)
+    uid = bytes(data[16:28])
+    socrc, = struct.unpack_from('<I', data, 0x1C)
+    revoke, crc = struct.unpack_from('<II', data, 0x38)
+    if magic != REC_MAGIC or hsize != REC_HDR or not REC_HDR <= length <= min(len(data), 0x2000) or length % 4:
+        raise ValueError('not a record: magic 0x%08X, header %d, length %d' % (magic, hsize, length))
+    ok = crc32(bytes(data[:0x38]) + bytes(data[0x40:length])) == crc
+    secs, pos = [], REC_HDR
+    while pos < length:
+        if pos + 4 > length:
+            raise ValueError('section header crosses the end at 0x%X' % pos)
+        sid, ln = struct.unpack_from('<HH', data, pos)
+        if pos + 4 + ln > length or ln % 4 or (secs and sid <= secs[-1][0]):
+            raise ValueError('section %d at 0x%X: length %d or order' % (sid, pos, ln))
+        secs.append((sid, bytes(data[pos + 4:pos + 4 + ln])))
+        pos += 4 + ln
+    return ({'magic': magic, 'format': fmt, 'hsize': hsize, 'length': length, 'sequence': seq, 'uid': uid,
+             'socrc': socrc, 'revoke': revoke, 'crc': crc, 'crc_ok': ok}, secs)
+
+
+def active_record(info, slots):
+    """The active record's bytes from OCAL_INFO (info) and both slots (slots: 0x4000 bytes as
+    Meter.ocal_slots() reads them), or None when no record is active (flags bit 0 clear)."""
+    if not info.flags & 1 or info.slot not in (0, 1):
+        return None
+    base = 0x2000 * info.slot
+    return bytes(slots[base:base + info.length])
 OCAL_FLAGS = ['active', 'slot 0 valid', 'slot 1 valid', 'newer format', 'foreign UID',
               'section rejected', 'retake short/open', 'lock', 'transfer open', 'trace']
 
@@ -189,7 +364,8 @@ CAPS = ['STATE / STREAM', 'SCREEN', 'KEY', 'LCR_TABLES / LCR_SET', 'MEASURE / ME
         'calibration sweep of cal.s',                              # bit 25
         'own calibration area (OCAL_*, MONITOR)',                  # bit 26
         'start-up diagnostics (INFO 46..57)',                      # bit 27
-        'OCAL_LEVEL (DAC test amplitude)']                         # bit 28
+        'OCAL_LEVEL (DAC test amplitude)',                         # bit 28
+        'section 6 OFFS (amplitude tables), OCAL_INFO byte 26']    # bit 29
 # INFO bytes 46..53 (capability bit 27): progress word = 0x5350 << 16 | clock flags << 8 | stage
 # (firmware/own/own.inc BOOT_PROG, revision 17)
 BOOT_TAG = 0x5350
@@ -454,7 +630,10 @@ class Measure:
     markers: int = 0     # byte 64 (capability bit 24): bit 0 main, bit 1 secondary outside the
                          # accuracy table; 0 for a 64-byte record of older firmware
     ocal: int = 0        # byte 65 (capability bit 26): bit 0 gain applied, bit 1 GAIN for the
-                         # frequency but not this cell, bit 2 lock, bit 3 retake short / open
+                         # frequency but not this cell, bit 2 lock, bit 3 retake short / open;
+                         # capability bit 29: bit 4 amplitude correction d applied, bit 5 id 6
+                         # covers the frequency but not this reading, bit 6 the published window's
+                         # class (1 resolved, 0 noise-limited) (MEAS_OCAL_NAMES)
     SIZE = 64
 
     @classmethod
@@ -560,13 +739,15 @@ class OcalInfo:
     t_max: int
     meta_time: int
     meta_note: str
+    offs_freqs: int = 0      # byte 26 (capability bit 29): bit fi = the id-6 block of fi has valid bit 0
+                             # (OCS_OFREQ); byte 27 pad 0. Before bit 29 the pad, 0.
 
     @classmethod
     def parse(cls, d):
         if len(d) < 64:
             raise MeterError('OCAL_INFO of %d bytes, expected 64' % len(d))
-        fl, sl, fm, ln, sq, oq, cr, pr, gf, mf, rj, tm, _, mt = struct.unpack_from('<IBBHIIIBBBBHHI', d, 0)
-        return cls(fl, sl, fm, ln, sq, oq, cr, pr, gf, mf, rj, tm, mt, _text(d[32:60]))
+        fl, sl, fm, ln, sq, oq, cr, pr, gf, mf, rj, tm, of, _, mt = struct.unpack_from('<IBBHIIIBBBBHBBI', d, 0)
+        return cls(fl, sl, fm, ln, sq, oq, cr, pr, gf, mf, rj, tm, mt, _text(d[32:60]), of)
 
 
 @dataclass
@@ -600,6 +781,16 @@ class OcalRaw:
             raise MeterError('OCAL_RAW of %d bytes, expected 64' % len(d))
         v = struct.unpack_from('<IBBBBIffHBBffffffHHHHHHf', d, 0)
         return cls(*v[:17], tuple(v[17:20]), tuple(v[20:23]), v[23])
+
+    @property
+    def klass(self):
+        """The window's class, bit 0 of byte 22: 0 noise-limited, 1 resolved."""
+        return self.cls_ & RAW_CLASS
+
+    @property
+    def ref_i(self):
+        """Bit 1 of byte 22 (capability bit 29): 1 when the window's reference channel is I."""
+        return (self.cls_ & RAW_REF_I) >> 1
 
 
 @dataclass
@@ -1208,8 +1399,8 @@ class Meter:
     def ocal_write(self, body, chunk=500):
         """OCAL_WRITE of a body (sections of PROTOCOL.md 16.1); returns (result, slot, sequence).
         Status 2 with 3 data bytes raises StatusError with the section id and entry index."""
-        if len(body) % 4 or not 8 <= len(body) <= 0x9C0:
-            raise MeterError('body of %d bytes: 8..0x9C0, a multiple of 4' % len(body))
+        if len(body) % 4 or not 8 <= len(body) <= BODY_MAX:
+            raise MeterError('body of %d bytes: 8..0x%X, a multiple of 4' % (len(body), BODY_MAX))
         crc = crc32(body)
         off = 0
         while True:
@@ -1509,7 +1700,8 @@ def fmt_measure(m):
                 um if m.markers & 1 else '', SECONDARY_NAME.get(m.secondary_kind, m.secondary_kind),
                 m.secondary, um if m.markers & 2 else '', m.z, m.theta,
                 'parallel' if m.parallel else 'series', m.frequency, m.level, m.bias, m.range,
-                m.speed))
+                m.speed)) + ('  ocal 0x%02X (%s)' % (m.ocal, ', '.join(flag_names(m.ocal, MEAS_OCAL_NAMES)) or 'none')
+                             if len(m.raw) > 65 else '')
 
 
 def fmt_compare(c):
@@ -1665,6 +1857,15 @@ def cmd_main(a, m):
         need_yes(a, 'write the own calibration area')
         with open(a.file, 'rb') as f:
             body = f.read()
+        # section 6 or a body above the old limit only to a firmware with capability bit 29 (R8.4 item 5)
+        ids, pos = [], 0
+        while pos + 4 <= len(body):
+            sid, ln = struct.unpack_from('<HH', body, pos)
+            ids.append(sid)
+            pos += 4 + ln
+        if (SID_OFFS in ids or len(body) > BODY_MAX_OLD) and not m.info().has(CAP_OCAL_OFFS):
+            sys.exit('refused: the body holds section 6 or exceeds 0x%X bytes and the firmware lacks '
+                     'capability bit 29' % BODY_MAX_OLD)
         print('result %d slot %d sequence %d' % m.ocal_write(body))
     elif c == 'ocal-rollback':
         need_yes(a, 'revoke calibration records')

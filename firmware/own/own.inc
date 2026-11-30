@@ -163,7 +163,9 @@
 @ no-init words below FAULT_FLAG: 0x2001E000..0x2001FFEF lies outside every area a start code
 @ writes (starter below 0x20002000 and 0x20000000..0x2000003F, slot below 0x20002B00, the
 @ application's scatter-load 0x20000000..0x200163A7 (src/rodata_04.s region table) and its stack
-@ below 0x200163A8, own_start's clear 0x20018000..0x2001DFFF).
+@ below 0x200163A8, own_start's clear 0x20018000..0x2001DFFF). Its lower part
+@ 0x2001E000..0x2001FFDF is the OCAL_WRITE staging buffer OCAL_STG (below, OWN_CAL_DESIGN.md
+@ R8b.6 item 2); only ocal.s h_ocal_write and ocal_commit store there.
         .equ    BOOT_PREV,      0x2001FFE8      @ the progress word the previous start left
                                                 @ (copied by own_reset; 0 when its tag is not ours)
         .equ    BOOT_PROG,      0x2001FFEC      @ progress word of this start: tag << 16 | clock
@@ -551,6 +553,12 @@
         .equ    CAP_OLEVEL,     1 << 28         @ OCAL_LEVEL: the DAC test amplitude 0.05..2.34 V
                                                 @ while OCAL_LOCK holds (ocal.s, meas.s), OCAL_RAW
                                                 @ pad = the amplitude in use, flags bit 2 = clamped
+        .equ    CAP_OCAL_OFFS,  1 << 29         @ the amplitude correction of the own calibration
+                                                @ area (ocal.s, OWN_CAL_DESIGN.md revision 8):
+                                                @ section id 6 (15-node tables per gain code),
+                                                @ OCAL_WRITE bodies up to 0x1FA0 bytes staged at
+                                                @ OCAL_STG, OCAL_INFO byte 26, MEASURE byte 65
+                                                @ bits 4..6, OCAL_RAW class bit 1 (I reference)
 
 @ ============================================================================
 @ Our RAM: 0x20018000..0x2001DFFF (24 KiB above the vendor stack top 0x200163A8, below the
@@ -580,7 +588,10 @@
         .equ    CTL_SIZE,       0x1DE0          @ O_OCAL - O_CTL (CT_END 0x16B4, ctl.inc check)
         .equ    O_OCAL,         0x4F00          @ ocal.s state, 0xCE0 bytes (revision 3:
                                                 @ state 0xA0 = 0x80 + the level-monitor snapshot,
-                                                @ raw record 0x40, trace 0x200, staging 0xA00):
+                                                @ raw record 0x40, trace 0x200, from revision 8
+                                                @ the id-6 words at 0x2E0..0x373 and 0x374..0xCDF
+                                                @ unused; the staging buffer is OCAL_STG outside
+                                                @ OWN_RAM):
                                                 @ below O_CAL, from the unused end of O_CTL
         .equ    OCAL_SIZE,      0xCE0
         .equ    O_CAL,          0x5BE0          @ cal.s state, 0x200 bytes (the calibration sweep,
@@ -661,6 +672,21 @@
         .endif
         .if     O_PWR + PWR_SIZE > OWN_RAM_SIZE
         .error  "own.inc: O_PWR runs past the end of our RAM"
+        .endif
+
+@ OCAL_WRITE staging buffer (ocal.s; OWN_CAL_DESIGN.md R8b.6 item 2, R8c.3 item 1): the record
+@ header 0x40 + the body (BODY_MAX 0x1FA0 of ocal.s) = 0x1FE0 bytes from 0x2001E000, outside our
+@ RAM (so own_start's clear does not reach it; it is not cleared: a transfer starts at chunk 0
+@ and passes only with the CRC-32 of the whole body) and below the no-init word BOOT_PREV.
+@ The vendor calibration RAM 0x2000057C..0x2000118F, the serial (chip UID, read only) and the
+@ option bytes lie outside it.
+        .equ    OCAL_STG,       0x2001E000      @ staged record: header 0x40, body from + 0x40
+        .equ    OCAL_STG_SIZE,  0x1FE0          @ ends at 0x2001FFDF
+        .if     OCAL_STG < OWN_RAM + OWN_RAM_SIZE
+        .error  "own.inc: the OCAL staging buffer overlaps our RAM"
+        .endif
+        .if     OCAL_STG + OCAL_STG_SIZE > BOOT_PREV
+        .error  "own.inc: the OCAL staging buffer overlaps the no-init word BOOT_PREV"
         .endif
         .equ    OWN_PWR,        OWN_RAM + O_PWR
 

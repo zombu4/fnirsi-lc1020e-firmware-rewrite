@@ -5,8 +5,8 @@ on our build in the emulator and on a canned meter.
 Usage (from the repository root, after `make -C starter`, `make -C bootloader slot` and
 `make -C firmware own`):
     <python with unicorn 2.1.4> tests/test_ocal_run.py [case-name-prefix ...]
-The h cases need no emulator (any python3 -I). RUN LIMIT: 7 processes, one per prefix: h, u01, u02,
-u03, u04, u05a, u05b.
+The h cases need no emulator (any python3 -I). RUN LIMIT: one process per case: h_helpers, the twelve
+h_off_* cases of revision 8 (below), u01, u02, u03, u04, u05a, u05b.
 
 Rig: test_own_control.Ctl (tests/test_own_control.py 454: mode 'app' with timing, USB, the
 measurement path) with the area erased (test_own_ocal.ocal_patch()). EmuMeter is a tools/lc1020e.py
@@ -40,11 +40,16 @@ Cases:
   u05a / u05b  the owner's four references (99.986, 1000.0, 9997.9, 99988 ohm) at fi 2 / fi 3, three
        levels, bridges, speed 2: verdicts against the model, identifiability against an exact
        rational rank test with the widened anchor limits, the fit's products against the truth
+  h_off_plan, h_off_clip, h_off_read, h_off_restore, h_off_target, h_off_parts, h_off_insfile,
+  h_off_resume, h_off_warmup, h_off_link, h_off_replan, h_off_dwell: the revision-8 sweep collector
+       (OWN_CAL_DESIGN R8.8, R8b.6 item 4, R8c.7, R8c.8) on ModelMeter (below); each case's docstring
+       states what it expects; the owner's parts, fi 2 only, poll 0.5 s
 """
 
 import cmath
 import contextlib
 import fractions
+import hashlib
 import io
 import json
 import math
@@ -947,6 +952,822 @@ def u05b_owner_set_10_khz():
     """Identifiability at fi 3 (10 kHz): 99.986 ohm anchors magnitude and phase, 99988 ohm nothing; the
     bridges decide whether row c8 3 is identified (the expectation from the model)."""
     return identifiability(3)
+
+
+# ---------------------------------------------------------------------------------------------
+# revision 8: the sweep collector on a model meter (h_off cases, no emulator, no serial port)
+# ---------------------------------------------------------------------------------------------
+#
+# ModelMeter answers every command of the collector's allow-list from a model: the part in the
+# terminals (set by the prompt), amplitudes per volt by the divider of R8b.1 (ocal_run.per_volt_pred),
+# Z_nom = Z_part x exp(noise) with the window formula's noise (s2 = ocal_fit.N0_ASSUMED of the codes,
+# N 479) times kappa, the reference channel the larger amplitude, saturation (flags bit 0) above 2047.5
+# counts (or above `edge` for I code 0 under the lock), a window every 1.05 s after the last change
+# (LCR_SET, OCAL_LOCK, OCAL_LEVEL restart it). The noise of a window comes from random.Random keyed by
+# (seed, part, fi, bias, codes, drive, count) with count per configuration since the part's insertion,
+# so a run stopped between insertions and resumed draws the same windows as one uninterrupted run.
+
+import random  # noqa: E402
+import zlib  # noqa: E402
+
+PARTS8 = (('r100', 'anchor', 99.986), ('r1k', 'anchor', 1000.0), ('r10k', 'anchor', 9997.9),
+          ('r100k', 'anchor', 99988.0), ('r10', 'coverage', 10.0), ('r1', 'coverage', 1.0),
+          ('r1m', 'coverage', 1e6), ('r10m', 'coverage', 1e7))
+LEVELS = (0.1, 0.3, 0.6)
+CAPS8 = 0x3FEFFFFF
+
+
+def parts8(names=None):
+    return [R.Part8(n, k, v, 0.001 if k == 'anchor' else 0.0) for n, k, v in PARTS8 if names is None or n in names]
+
+
+class ModelMeter(lc1020e.Meter):
+    T_WINDOW = 1.05
+
+    def __init__(self, clock, seed=1, kappa=1.0, caps=CAPS8, uid=UID, firmware=b'test', slots=None, t_on=3600.0,
+                 z_fn=None, s2_fn=None, adc_fn=None, edge=None):
+        lc1020e.Meter.__init__(self, connect=False)
+        self.clock, self.seed, self.kappa, self.caps, self.uid, self.firmware = clock, seed, kappa, caps, uid, firmware
+        self.slots = slots if slots is not None else bytes(0x4000)
+        self.t_on, self.z_fn, self.s2_fn, self.adc_fn, self.edge = t_on, z_fn, s2_fn, adc_fn, edge
+        self.values = {n: v for n, k, v in PARTS8}
+        self.values.update({'short': 0.05, 'open': 5e8})
+        self.part = None
+        self.fi, self.li, self.bi, self.range, self.speed = 2, 2, 0, 0, 0
+        self.lock = None
+        self.damp = 0.0
+        self.t_damp = 0.0
+        self.t_change = 0.0
+        self.w0 = 100
+        self.prev = None
+        self.cache = {}
+        self.count = {}
+        self.sent = []
+        self.ocal_crc = 0x12345678
+
+    def insert(self, name):
+        self.part = name
+        self.count = {}
+        self._change()
+
+    # -- the model ---------------------------------------------------------------------------------
+    def _drive(self):
+        return self.damp if (self.lock is not None and self.damp) else LEVELS[self.li]
+
+    def _codes(self, z):
+        if self.lock is not None:
+            return self.lock
+        c8 = min(3, max(0, int(round(math.log10(max(abs(z), 100.0) / 100.0)))))
+        v0, i0 = R.per_volt_pred(abs(z), c8)
+        a = self._drive()
+        c5 = max([c for c in range(8) if v0 * a * 2 ** c <= 1800.0] or [0])
+        c6 = max([c for c in range(8) if i0 * a * 2 ** c <= 1800.0] or [0])
+        return c5, c6, c8
+
+    def _record(self, w):
+        if w in self.cache:
+            return self.cache[w]
+        name = self.part or 'open'
+        z = complex(self.values[name], 0.0)
+        if self.z_fn is not None:
+            z = self.z_fn(name, self.fi, self.bi, self.clock.now(), self)
+        c5, c6, c8 = self._codes(z)
+        v0, i0 = R.per_volt_pred(abs(z), c8)
+        a = self._drive()
+        av, ai = v0 * a * 2 ** c5, i0 * a * 2 ** c6
+        n0 = ocal_fit.N0_ASSUMED
+        s2v, s2i = n0[('V', c5)], n0[('I', c6)]
+        if self.s2_fn is not None:
+            s2v, s2i = self.s2_fn(name, c5, c6, a, s2v, s2i)
+        var = s2v / (64.0 * 479 * av * av) + s2i / (64.0 * 479 * ai * ai)
+        tb = R.f32bits(self.damp) if (self.lock is not None and self.damp) else 0
+        key = (self.seed, name, self.fi, self.bi, c5, c6, c8, tb)
+        k = self.count.get(key, 0)
+        self.count[key] = k + 1
+        rng = random.Random(zlib.crc32(repr(key + (k,)).encode()))
+        sd = self.kappa * math.sqrt(var)
+        zn = z * cmath.exp(complex(rng.gauss(0.0, sd), rng.gauss(0.0, sd)))
+        flags = 0
+        if av > 2047.5 or ai > 2047.5 or (self.edge is not None and self.lock is not None and c6 == 0 and ai > self.edge):
+            flags = 1
+        ref_i = 1 if ai >= av else 0
+        cls = 1 if min(av / math.sqrt(s2v), ai / math.sqrt(s2i)) >= ocal_fit.NEED_K else 0
+        mid = 2048                         # the model's ADC midpoint ([R3 fix]: the rail rule is 4095 / 0)
+        adc1 = (min(4095, int(mid + av)), max(0, int(mid - av)), mid)
+        adc2 = (min(4095, int(mid + ai)), max(0, int(mid - ai)), mid)
+        if self.adc_fn is not None:
+            adc1, adc2 = self.adc_fn(name, c5, c6, a, adc1, adc2)
+        rec = struct.pack('<IBBBBIffHBBffffffHHHHHHf', w & 0xFFFFFFFF, c5, c6, c8, int(self.lock is not None),
+                          R.FREQ_HZ[self.fi], LEVELS[self.li], (0.0, 0.5)[self.bi], 479, cls | (ref_i << 1), flags,
+                          zn.real, zn.imag, av, ai, s2v, s2i, adc1[0], adc1[1], adc1[2], adc2[0], adc2[1], adc2[2],
+                          self.damp if (self.lock is not None and self.damp) else 0.0)
+        self.cache[w] = rec
+        return rec
+
+    def _latest(self):
+        k = int((self.clock.now() - self.t_change) / self.T_WINDOW)
+        if k < 1:
+            return self.prev if self.prev is not None else self._record(self.w0)
+        return self._record(self.w0 + k)
+
+    def _change(self):
+        self.prev = self._latest()
+        self.w0 = struct.unpack_from('<I', self.prev, 0)[0]
+        self.cache = {self.w0: self.prev}
+        self.t_change = self.clock.now()
+
+    def request(self, cmd, payload=b'', timeout=None, on_frame=None):
+        self.sent.append((round(self.clock.now(), 4), cmd, bytes(payload)))
+        C = lc1020e.C
+        if cmd == C['INFO']:
+            return 0, struct.pack('<BI16s12sBIII', 1, self.caps, self.firmware, self.uid, 1, 3, 0x30000, 0)
+        if cmd == C['STATE']:
+            return 0, struct.pack('<BHBBBIffBBBBBBBHBI', 1, 0, 1, 1, 4, R.FREQ_HZ[self.fi], LEVELS[self.li],
+                                  (0.0, 0.5)[self.bi], self.range, self.speed, 0, 0, 0, 0xFF, 1, 0, 0,
+                                  int((self.clock.now() + self.t_on) * 1000) & 0xFFFFFFFF)
+        if cmd == C['LCR_TABLES']:
+            lid = payload[0]
+            if lid == 2:
+                return 0, lcr_list(2, 1, b'FREQ', list(R.FREQ_HZ), [b'f'] * 6)
+            if lid == 3:
+                return 0, lcr_list(3, 2, b'AMP', list(LEVELS), [b'a'] * 3)
+            return 0, lcr_list(4, 2, b'BIAS', [0.0, 0.5], [b'b'] * 2)
+        if cmd == C['LCR_SET']:
+            s, i = payload[0], payload[1]
+            if s == 2:
+                self.fi = i
+            elif s == 3:
+                if i == 2 and self.bi:
+                    return 3, bytes(66)
+                self.li = i
+            elif s == 4:
+                self.bi = i
+                if i and self.li == 2:
+                    self.li = 1
+            elif s == 5:
+                if self.lock is not None:
+                    return 3, bytes(66)
+                self.range = i
+            elif s == 6:
+                self.speed = i
+            self._change()
+            return 0, bytes(66)
+        if cmd == C['MEASURE']:
+            rec = lc1020e.OcalRaw.parse(self._latest())
+            d = bytearray(66)
+            struct.pack_into('<I', d, 0, rec.window)
+            struct.pack_into('<I', d, 41, OVL if rec.flags & 1 else R.f32bits(abs(complex(rec.z_re, rec.z_im))))
+            d[65] = 4 if self.lock is not None else 0
+            return 0, bytes(d)
+        if cmd == C['OCAL_INFO']:
+            active = self.slots[:4] == struct.pack('<I', 0x4C41434F)
+            ln = struct.unpack_from('<I', self.slots, 8)[0] if active else 0
+            d = struct.pack('<IBBHIIIBBBBHBBI', 1 | 2 if active else 0, 0 if active else 0xFF, 1, ln, 1, 0,
+                            self.ocal_crc, 0, 0, 0, 0, 26, 0, 0, 0) + bytes(32)
+            return 0, d
+        if cmd == C['OCAL_READ']:
+            slot, off, ln = struct.unpack('<BHH', payload)
+            return 0, self.slots[0x2000 * slot + off:0x2000 * slot + off + ln]
+        if cmd == C['CAL_READ']:
+            copy, off, ln = struct.unpack('<BHH', payload)
+            return 0, bytes(ln)
+        if cmd == C['OCAL_LOCK']:
+            before = self._latest()
+            if bytes(payload) == R.RELEASE:
+                self.lock = None
+                self.damp = 0.0
+            else:
+                self.lock = (payload[0], payload[1], payload[2])
+            self._change()
+            return 0, before
+        if cmd == C['OCAL_RAW']:
+            return 0, self._latest()
+        if cmd == C['OCAL_LEVEL']:
+            v = struct.unpack('<f', payload)[0]
+            before = self._latest()
+            if v != 0.0 and self.lock is None:
+                return 3, before
+            self.damp = v
+            self.t_damp = self.clock.now()
+            self._change()
+            return 0, before
+        return 1, b''
+
+
+class Shield(object):
+    def __init__(self):
+        self.n = 0
+
+    @contextlib.contextmanager
+    def __call__(self):
+        self.n += 1
+        yield
+
+
+def collector8(meter, clock, plan, prompt=None, outdir=None, log=None, shield=None):
+    """A SweepCollector on the model meter; the prompt inserts the part (prompt(part, again) may wrap it)."""
+    def ins(part, again):
+        meter.insert(part.name if part.kind not in ('short', 'open') else part.kind)
+    col = R.SweepCollector(meter, clock, prompt or ins, log or ListLog(), plan, note='h8', unix_time=1764400000,
+                           shield=shield)
+    return col
+
+
+def started(meter, clock, plan, outdir, prompt=None, shield=None):
+    """check() and backup() done."""
+    col = collector8(meter, clock, plan, prompt=prompt, shield=shield)
+    col.check(outdir)
+    col.backup(outdir, 'test')
+    return col
+
+
+def plan8(names=None, **kw):
+    kw.setdefault('fis', (2,))
+    kw.setdefault('bias', False)
+    kw.setdefault('poll', 0.5)
+    return R.Plan8(parts8(names), **kw)
+
+
+def strip(ws):
+    return [{k: v for k, v in w.items() if k not in ('t', 'window')} for w in ws]
+
+
+class Stop(Exception):
+    pass
+
+
+def stop_at(meter, name, again_too=False):
+    """A prompt that inserts the part and raises KeyboardInterrupt when asked for part `name`."""
+    def p(part, again):
+        if part.name == name:
+            raise KeyboardInterrupt
+        meter.insert(part.name if part.kind not in ('short', 'open') else part.kind)
+    return p
+
+
+@case
+def h_off_plan():
+    """h-off-plan: the pairs of every role, the ladder (0.05 x 2^(m/3), m 0..13, and 1.1 V), every in-band
+    cell and the low cells per step from the autoranged amplitudes per volt (independent recomputation),
+    cells read at fewer than 2 drives dropped, the 4 sweeps up / down / up / down, 3 windows, and the
+    planner check of R8c.5a: at KAPPA 2.32 more cells fail than at 0.71."""
+    check(len(R.LADDER) == 15 and abs(R.LADDER[0] - 0.05) < 1e-15 and abs(R.LADDER[13] - 0.05 * 2 ** (13 / 3.0)) < 1e-12
+          and R.LADDER[14] == 1.1, 'ladder %r' % (R.LADDER,))
+    check(R.SWEEP_DIRS == ('up', 'down', 'up', 'down') and R.WINDOWS == 3, 'sweeps / windows')
+    P = {n: R.Part8(n, k, v) for n, k, v in PARTS8}
+    check(R.pair_c8s(P['r100'], 0) == [0, 1] and R.pair_c8s(P['r1k'], 1) == [0, 1, 2] and R.pair_c8s(P['r10k'], 2) == [0, 1, 2, 3]
+          and R.pair_c8s(P['r100k'], 3) == [0, 1, 2, 3] and R.pair_c8s(P['r10'], 0) == [0] and R.pair_c8s(P['r1'], 0) == [0]
+          and R.pair_c8s(P['r1m'], 3) == [0, 3] and R.pair_c8s(P['r10m'], 0) == [0], 'pairs')
+    lo, hi = 620.0, 2040.0
+    mid = math.sqrt(lo * hi)
+    for name, c8 in (('r1k', 1), ('r1', 0), ('r10m', 0), ('r100k', 1)):
+        v0, i0 = R.per_volt_pred(P[name].value, c8)
+        pp = R.plan_pair(v0, i0, {})
+        seen = {}
+        for k, a in enumerate(R.LADDER):
+            av = [v0 * a * 2 ** c for c in range(8)]
+            ai = [i0 * a * 2 ** c for c in range(8)]
+            inv = [c for c in range(8) if lo <= av[c] <= hi]
+            ini = [c for c in range(8) if lo <= ai[c] <= hi]
+            exp = {(c5, c6) for c5 in inv for c6 in ini}
+            if ini:
+                b = min(ini, key=lambda c: abs(math.log(ai[c] / mid)))
+                exp |= {(c5, b) for c5 in range(8) if (38.75 if c5 < 7 else 0.56 * math.sqrt(ocal_fit.N0_ASSUMED[('V', 7)]))
+                        <= av[c5] < lo}
+            if inv:
+                b = min(inv, key=lambda c: abs(math.log(av[c] / mid)))
+                exp |= {(b, c6) for c6 in range(8) if (38.75 if c6 < 7 else 0.56 * math.sqrt(ocal_fit.N0_ASSUMED[('I', 7)]))
+                        <= ai[c6] < lo}
+            for c in exp:
+                seen.setdefault(c, []).append(k)
+        want = {}
+        for c, ks in seen.items():
+            if len(ks) >= 2:
+                for k in ks:
+                    want.setdefault(k, []).append(c)
+        check({k: sorted(v) for k, v in want.items()} == pp, '%s c8 %d: plan %r, expected %r' % (name, c8, pp, want))
+    # the 4 sweeps of one pair through the collector: drives sent per sweep up / down / up / down
+    clock = FakeClock()
+    m = ModelMeter(clock)
+    plan = plan8()
+    col = started(m, clock, plan, tempfile.mkdtemp(prefix='ocal_run_h8_'))
+    col._prepare()
+    part = [p for p in plan.parts if p.name == 'r1k'][0]
+    m.insert('r1k')
+    a = col._auto(part, 2, 0)
+    col.read8[('r1k', 2)] = R.per_volt(a, a['c8'])[:2] + (a['c8'],)
+    n0 = len(m.sent)
+    col._sweeps(part, 2, 0, [1], targeted=False)
+    drives = [struct.unpack('<f', p)[0] for _, c, p in m.sent[n0:] if c == lc1020e.C['OCAL_LEVEL']]
+    v0, i0 = R.per_volt(a, 1)
+    ks = sorted(R.plan_pair(v0, i0, {}))
+    exp = [R.LADDER[k] for k in ks] + [R.LADDER[k] for k in ks[::-1]]
+    exp = exp + exp
+    check(len(drives) == len(exp) and all(abs(x - y) < 1e-6 for x, y in zip(drives, exp)), 'drives %r' % drives[:8])
+    w3 = [w for w in col.wins8 if w['kind'] == 'ladder']
+    per = {}
+    for w in w3:
+        per[w['lock']] = per.get(w['lock'], 0) + 1
+    check(per and all(v == 3 for v in per.values()), 'windows per lock %r' % sorted(set(per.values())))
+    col.restore()
+    # the planner check: more failing cells at KAPPA 2.32 than at 0.71 (q1_owner.out / q1_k232.out)
+    col2 = collector8(ModelMeter(FakeClock()), FakeClock(), plan8())
+    locks = col2.plan_locks(2)
+    anchors = {p.name: p.uncertainty for p in col2.plan.parts if p.kind == 'anchor'}
+    r1 = ocal_fit.planner_check(locks, anchors, 0.71 ** 2)
+    r2 = ocal_fit.planner_check(col2.plan_locks(2), anchors, 2.32 ** 2)
+    check(len(r2['failing_cells']) > len(r1['failing_cells']) and r1['q'], 'planner: %d failing at 0.71, %d at 2.32'
+          % (len(r1['failing_cells']), len(r2['failing_cells'])))
+    NOTES.append('h_off_plan: %d planned locks at fi 2, failing cells %d (KAPPA 0.71) / %d (KAPPA 2.32)'
+                 % (len(locks), len(r1['failing_cells']), len(r2['failing_cells'])))
+    return True
+
+
+@case
+def h_off_clip():
+    """h-off-clip: sigma^2 of V above 4 x its reference above 0.7 V and an ADC rail of I (4095) above 0.9 V each
+    stop the up sweep at that step; the later sweeps stay below it; a code first read above 0.6 V in a step
+    with no other cell is not taken as the reference. [R3 fix] The sigma onset is 0.7 V, between the ladder's
+    0.635 and 0.8 V: at "above 0.8 V" the model's drive is the float32 of 0.8 (0.800000012), so the onset fell
+    on the 0.8 V step itself and the expected stop above it could not hold (scratchpad r3fix/d9.py)."""
+    for kind in ('sigma', 'adc'):
+        clock = FakeClock()
+        s2_fn = (lambda name, c5, c6, a, s2v, s2i: (s2v * (10.0 if a > 0.7 else 1.0), s2i)) if kind == 'sigma' else None
+        adc_fn = (lambda name, c5, c6, a, x1, x2: (x1, (4095, x2[1], x2[2]) if a > 0.9 else x2)) if kind == 'adc' else None
+        m = ModelMeter(clock, s2_fn=s2_fn, adc_fn=adc_fn)
+        plan = plan8()
+        col = started(m, clock, plan, tempfile.mkdtemp(prefix='ocal_run_h8_'))
+        col._prepare()
+        part = [p for p in plan.parts if p.name == 'r1k'][0]
+        m.insert('r1k')
+        a = col._auto(part, 2, 0)
+        col.read8[('r1k', 2)] = R.per_volt(a, a['c8'])[:2] + (a['c8'],)
+        n0 = len(m.sent)
+        col._sweeps(part, 2, 0, [1], targeted=False)
+        lim = 0.7 if kind == 'sigma' else 0.9
+        key = (2, 0, 'r1k', 1)
+        check(key in col.clip_max and R.LADDER[col.clip_max[key] + 1] > lim and R.LADDER[col.clip_max[key]] <= lim + 1e-9,
+              '%s: clip_max %r' % (kind, col.clip_max))
+        stop = R.LADDER[col.clip_max[key] + 1]
+        drives = [struct.unpack('<f', p)[0] for _, c, p in m.sent[n0:] if c == lc1020e.C['OCAL_LEVEL']]
+        first = drives.index(min(d for d in drives if d >= stop - 1e-6))
+        check(all(d <= R.LADDER[col.clip_max[key]] + 1e-6 for d in drives[first + 1:]),
+              '%s: a drive above the clip after the stop' % kind)
+        check(col.stops and col.stops[0]['why'], 'stop not reported')
+        col.restore()
+    # the reference rule
+    clock = FakeClock()
+    m = ModelMeter(clock)
+    col = started(m, clock, plan8(), tempfile.mkdtemp(prefix='ocal_run_h8_'))
+    col._prepare()
+    part = [p for p in col.plan.parts if p.name == 'r1k'][0]
+    m.insert('r1k')
+    col._auto(part, 2, 0)
+    ck = (2, 0, 'r1k', 1)
+    col._step(part, 1, 0.9, [(0, 0)], 2, 0, 'ladder', 0, 'up', clip_key=ck)
+    check(not any(k[:4] == ck for k in col.clip_ref), 'a reference taken at 0.9 V with no other cell: %r' % col.clip_ref)
+    col._step(part, 1, 0.5, [(0, 0)], 2, 0, 'ladder', 0, 'up', clip_key=ck)
+    check(ck + ('V', 0) in col.clip_ref and ck + ('I', 0) in col.clip_ref, 'no reference at 0.5 V: %r' % col.clip_ref)
+    col.restore()
+    return True
+
+
+def _run8(meter, clock, plan, outdir, prompt=None, state=None, shield=None):
+    col = collector8(meter, clock, plan, prompt=prompt, shield=shield)
+    if state is not None:
+        col.resume_check(outdir, state)
+        col.check(outdir)
+    else:
+        col.check(outdir)
+        col.backup(outdir, 'test')
+    return col, col.run8(outdir, 'test', state)
+
+
+def _state_of(outdir):
+    names = [n for n in os.listdir(outdir) if n.endswith('-state.json')]
+    with open(os.path.join(outdir, names[0])) as fh:
+        return json.load(fh)
+
+
+@case
+def h_off_read():
+    """h-off-read: the active record is read with OCAL_READ (the backup) before any OCAL_LOCK and lands in the
+    RUNFILE byte for byte."""
+    import test_ocal_fit as TF
+    rec = TF.make_record(struct.pack('<HH', 5, 4) + struct.pack('<HH', 9, 0))
+    slots = rec + bytes(0x4000 - len(rec))
+    clock = FakeClock()
+    m = ModelMeter(clock, slots=slots)
+    d = tempfile.mkdtemp(prefix='ocal_run_h8_')
+    col, run = _run8(m, clock, plan8(), d)
+    C = lc1020e.C
+    cmds = [c for _, c, _ in m.sent]
+    first_lock = cmds.index(C['OCAL_LOCK'])
+    check(cmds[:first_lock].count(C['OCAL_READ']) == 64, 'OCAL_READ before the first OCAL_LOCK: %d'
+          % cmds[:first_lock].count(C['OCAL_READ']))
+    check(run['active_record'] == rec.hex() and col.bias_limit == 9, 'active record %r, bias limit %r'
+          % (run['active_record'][:40] if run['active_record'] else None, col.bias_limit))
+    ocal_fit.parse_run8(run)
+    return True
+
+
+@case
+def h_off_restore():
+    """h-off-restore: every exit (complete, Ctrl-C at a prompt, an OCAL_LEVEL refused, a deliberate stop)
+    runs the restore in the shield: OCAL_LEVEL 0, then the release, then (when the bias was changed)
+    LCR_SET bias 0 before frequency, level, bias, speed, range."""
+    C = lc1020e.C
+
+    def tail(m, n0):
+        return [(c, p) for _, c, p in m.sent[n0:]]
+
+    def check_restore(m, col, what, bias=False):
+        seq = [(c, p) for _, c, p in m.sent if c in (C['OCAL_LEVEL'], C['OCAL_LOCK'], C['LCR_SET'])]
+        k = max(i for i, (c, p) in enumerate(seq) if c == C['OCAL_LEVEL'] and p == struct.pack('<f', 0.0))
+        rest = seq[k:]
+        check(rest[0] == (C['OCAL_LEVEL'], struct.pack('<f', 0.0)) and rest[1] == (C['OCAL_LOCK'], R.RELEASE),
+              '%s: restore begins %r' % (what, rest[:2]))
+        sets = [p for c, p in rest[2:] if c == C['LCR_SET']]
+        want = ([b'\x04\x00'] if bias else []) + [bytes((2, 2)), bytes((3, 2)), bytes((4, 0)), bytes((6, 0)), bytes((5, 0))]
+        check(sets == want, '%s: restore LCR_SET %r, expected %r' % (what, sets, want))
+        check(m.lock is None and m.damp == 0.0 and not col.restore_failures, '%s: lock %r damp %r failures %r'
+              % (what, m.lock, m.damp, col.restore_failures))
+    # complete (a short plan: 1K .. 10M at fi 2, bias 0.5 V included, then the terminals)
+    clock = FakeClock()
+    m = ModelMeter(clock)
+    sh = Shield()
+    col, run = _run8(m, clock, plan8(bias=True), tempfile.mkdtemp(prefix='ocal_run_h8_'), shield=sh)
+    check(sh.n == 1, 'shield %d' % sh.n)
+    check_restore(m, col, 'complete', bias=True)
+    # Ctrl-C at the second prompt
+    clock = FakeClock()
+    m = ModelMeter(clock)
+    try:
+        _run8(m, clock, plan8(), tempfile.mkdtemp(prefix='ocal_run_h8_'), prompt=stop_at(m, 'r1'))
+        raise AssertionError('Ctrl-C: the run completed')
+    except R.Aborted as e:
+        check(str(e) == 'interrupted', 'Ctrl-C: %s' % e)
+    # an OCAL_LEVEL answered with status 3 (the lock released under it)
+    clock = FakeClock()
+    m = ModelMeter(clock)
+    orig = m.request
+    state = {'n': 0}
+
+    def req(cmd, payload=b'', timeout=None, on_frame=None):
+        if cmd == C['OCAL_LEVEL'] and payload != struct.pack('<f', 0.0):
+            state['n'] += 1
+            if state['n'] == 5:
+                return 3, m._latest()
+        return orig(cmd, payload, timeout, on_frame)
+    m.request = req
+    col = collector8(m, clock, plan8())
+    col.check(tempfile.mkdtemp(prefix='ocal_run_h8_'))
+    d = tempfile.mkdtemp(prefix='ocal_run_h8_')
+    col.backup(d, 'test')
+    try:
+        col.run8(d, 'test')
+        raise AssertionError('status 3: the run completed')
+    except R.Aborted as e:
+        check('OCAL_LEVEL' in str(e) and 'status 3' in str(e), 'status 3: %s' % e)
+    m.request = orig
+    check_restore(m, col, 'OCAL_LEVEL status 3')
+    # a deliberate stop (D32 with 0.01 h approved) keeps the files
+    clock = FakeClock()
+    m = ModelMeter(clock)
+    d = tempfile.mkdtemp(prefix='ocal_run_h8_')
+    try:
+        _run8(m, clock, plan8(approved_h=0.01), d)
+        raise AssertionError('D32: the run completed')
+    except R.Stopped as e:
+        check('D32' in str(e), 'stop: %s' % e)
+    st = _state_of(d)
+    check(len(st['insertions']) == 3 and all(os.path.exists(os.path.join(d, i['file'])) for i in st['insertions']),
+          'D32: state %r' % st['insertions'])
+    return True
+
+
+@case
+def h_off_target():
+    """h-off-target: the targeted steps (top: the code at 2030 counts, floor: 0.97 x its needed floor, the drive
+    clamped to 0.05 .. 1.1 V, the other channel in band) and the I0 bisection: drives x 2^(1/12) to the overload,
+    then five halvings, the bracket at most 1 / 538 of the clean drive."""
+    cands = {}
+    for n, k, v in PARTS8:
+        p = R.Part8(n, k, v)
+        ac8 = min(3, max(0, int(round(math.log10(max(v, 100.0) / 100.0)))))
+        for c8 in R.pair_c8s(p, ac8):
+            cands[(n, c8)] = R.per_volt_pred(v, c8)
+    tp = R.targeted_plan(cands, {})
+    check(len(tp) == 32, 'targeted steps %d of 32' % len(tp))
+    for (ch, c, kind), (pair, a, cell) in tp.items():
+        v0, i0 = cands[pair]
+        x0, o0 = (v0, i0) if ch == 'V' else (i0, v0)
+        target = 2030.0 if kind == 'top' else 0.97 * ocal_fit.needed_range((ch, c), {})[0]
+        check(0.05 <= a <= 1.1, '%s%d %s drive %g' % (ch, c, kind, a))
+        if 0.05 < a < 1.1:
+            check(abs(x0 * a * 2 ** c / target - 1.0) < 1e-9, '%s%d %s amplitude %g, target %g' % (ch, c, kind, x0 * a * 2 ** c, target))
+        oc = cell[1] if ch == 'V' else cell[0]
+        check(620.0 <= o0 * a * 2 ** oc <= 2040.0 and (cell[0] if ch == 'V' else cell[1]) == c,
+              '%s%d %s partner %d at %g' % (ch, c, kind, oc, o0 * a * 2 ** oc))
+    bp = R.bisect_plan(cands)
+    check(sorted(bp) == [1, 2, 3], 'bisect c8 %r' % sorted(bp))
+    clock = FakeClock()
+    edge = 1900.0
+    m = ModelMeter(clock, edge=edge)
+    col = started(m, clock, plan8(), tempfile.mkdtemp(prefix='ocal_run_h8_'))
+    col._prepare()
+    pair, a0, c5 = bp[1]
+    part = [p for p in col.plan.parts if p.name == pair[0]][0]
+    m.insert(part.name)
+    a = col._auto(part, 2, 0)
+    col.read8[(part.name, 2)] = R.per_volt(a, a['c8'])[:2] + (a['c8'],)
+    i0 = R.per_volt(a, 1)[1]
+    n0 = len(m.sent)
+    col._bisect(part, 1, a0, c5, 2, 0, 0, 'up')
+    drives = [struct.unpack('<f', p)[0] for _, c, p in m.sent[n0:] if c == lc1020e.C['OCAL_LEVEL']]
+    over = [d for d in drives if i0 * d > edge]
+    k = drives.index(over[0])
+    check(all(abs(drives[j + 1] / drives[j] - 2 ** (1 / 12.0)) < 1e-6 for j in range(k)), 'overshoot ratio %r' % drives[:k + 1])
+    halv = drives[k + 1:]
+    check(len(halv) == 5, 'halvings %d: %r' % (len(halv), halv))
+    lo, hi = (drives[k - 1] if k else a0 / 2 ** (1 / 12.0)), drives[k]
+    for d in halv:
+        check(abs(d - 0.5 * (lo + hi)) < 1e-6, 'halving %g of %g .. %g' % (d, lo, hi))
+        if i0 * d > edge:
+            hi = d
+        else:
+            lo = d
+    check((hi - lo) / lo <= 1.0 / 538.0 + 1e-9, 'bracket %g .. %g' % (lo, hi))
+    col.restore()
+    return True
+
+
+@case
+def h_off_parts():
+    """h-off-parts: the plan is refused without the 1 ohm, 10 ohm, 1 Mohm or 10 Mohm part (each named); without
+    0.1 ohm it is made and the listed shortfall estimate names V6 to 49.0 and V7 to 98.0 counts."""
+    for missing in ('r1', 'r10', 'r1m', 'r10m'):
+        try:
+            R.Plan8(parts8([n for n, _, _ in PARTS8 if n != missing]))
+            raise AssertionError('no %s: plan made' % missing)
+        except ValueError as e:
+            role = {'r1': '1R', 'r10': '10R', 'r1m': '1M', 'r10m': '10M'}[missing]
+            check(role in str(e), 'no %s: %s' % (missing, e))
+    plan = R.Plan8(parts8())
+    check([p.name for p in plan.parts][:3] == ['r1k', 'r1', 'r10'] and [p.kind for p in plan.parts][-3:] ==
+          ['short', 'open', 'short'], 'order %r' % [p.name for p in plan.parts])
+    lines = R.shortfall_estimate(plan.parts)
+    check('49.0' in lines[0] and '98.0' in lines[1], 'shortfall %r' % lines)
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        rc = R.main(['out', '--resistor', 'r1k=1000', '--coverage', 'r1=1', '--coverage', 'r10=10', '--coverage',
+                     'r1m=1e6'])
+    check(rc == 1 and 'refused' in out.getvalue() and '10M' in out.getvalue(), 'CLI without 10 Mohm: %r %r'
+          % (rc, out.getvalue()))
+    return True
+
+
+@case
+def h_off_insfile():
+    """h-off-insfile: each insertion file is opened with mode x (an orphan file of the same index is left as it
+    is and the next free name taken), the state file is replaced atomically (no temporary left, every named
+    file's SHA-256 matching), and a stop between the insertion file and the state update leaves that insertion
+    to be collected again on resume."""
+    clock = FakeClock()
+    m = ModelMeter(clock)
+    d = tempfile.mkdtemp(prefix='ocal_run_h8_')
+    col = collector8(m, clock, plan8(), prompt=stop_at(m, 'r100'))
+    col.check(d)
+    col.backup(d, 'test')
+    calls = {'n': 0}
+    orig = col._save_state
+
+    def failing(base):
+        calls['n'] += 1
+        if calls['n'] == 4:              # new_state, ins00, ins01, then the state after ins02
+            raise R.Aborted('simulated stop between the insertion file and the state')
+        return orig(base)
+    col._save_state = failing
+    try:
+        col.run8(d, 'test')
+        raise AssertionError('the simulated stop did not stop the run')
+    except R.Aborted as e:
+        check('simulated stop' in str(e), str(e))
+    st = _state_of(d)
+    check([i['index'] for i in st['insertions']] == [0, 1], 'state after the stop %r' % st['insertions'])
+    files = sorted(n for n in os.listdir(d) if '-ins' in n)
+    check(len(files) == 3 and not [n for n in os.listdir(d) if n.endswith('.tmp')], 'files %r' % files)
+    for i in st['insertions']:
+        with open(os.path.join(d, i['file'])) as fh:
+            check(hashlib.sha256(fh.read().encode()).hexdigest() == i['sha256'], 'SHA-256 of %s' % i['file'])
+    try:
+        open(os.path.join(d, files[0]), 'x')
+        raise AssertionError('mode x reopened an insertion file')
+    except FileExistsError:
+        pass
+    m2 = ModelMeter(clock)
+    col2 = collector8(m2, clock, plan8(), prompt=stop_at(m2, 'r100'))
+    col2.resume_check(d, st)
+    col2.check(d)
+    try:
+        col2.run8(d, 'test', st)
+        raise AssertionError('the resumed run did not stop at r100')
+    except R.Aborted as e:
+        check(str(e) == 'interrupted', str(e))
+    st2 = _state_of(d)
+    names = [i['file'] for i in st2['insertions']]
+    check([i['index'] for i in st2['insertions']] == [0, 1, 2] and names[2].endswith('-ins02-2.json'),
+          'state after the resume %r' % names)
+    return True
+
+
+@case
+def h_off_resume():
+    """h-off-resume: a run stopped (Ctrl-C) at the fourth prompt and resumed gives the same windows and records
+    as an uninterrupted run on the same model (apart from times and window numbers); a changed UID, firmware,
+    plan, active record CRC or insertion file is refused with nothing sent but INFO and OCAL_INFO."""
+    names = None
+    clock = FakeClock()
+    mA = ModelMeter(clock, seed=7)
+    dA = tempfile.mkdtemp(prefix='ocal_run_h8_')
+    colA, runA = _run8(mA, clock, plan8(names), dA)
+    clock = FakeClock()
+    mB = ModelMeter(clock, seed=7)
+    dB = tempfile.mkdtemp(prefix='ocal_run_h8_')
+    try:
+        _run8(mB, clock, plan8(names), dB, prompt=stop_at(mB, 'r100'))
+        raise AssertionError('run B completed')
+    except R.Aborted as e:
+        check(str(e) == 'interrupted', str(e))
+    st = _state_of(dB)
+    check(len(st['insertions']) == 3, 'insertions before the stop %d' % len(st['insertions']))
+    clock2 = FakeClock()
+    mB2 = ModelMeter(clock2, seed=7)
+    colB, runB = _run8(mB2, clock2, plan8(names), dB, state=st)
+    wa, wb = strip(runA['windows']), strip(runB['windows'])
+    check(len(wa) == len(wb) and wa == wb, 'windows differ: %d / %d, first difference %r' % (
+        len(wa), len(wb), next(((x, y) for x, y in zip(wa, wb) if x != y), None)))
+    check(strip(runA['autos']) == strip(runB['autos']), 'autoranged records differ')
+    # refusals
+    C = lc1020e.C
+    import copy
+    for what, mod in (('UID', lambda s, m: setattr(m, 'uid', bytes(12))),
+                      ('firmware', lambda s, m: setattr(m, 'firmware', b'other')),
+                      ('capabilities', lambda s, m: setattr(m, 'caps', CAPS8 & ~(1 << 27))),
+                      ('plan', lambda s, m: s.__setitem__('plan_sha256', '0' * 64)),
+                      ('record CRC', lambda s, m: setattr(m, 'ocal_crc', 1)),
+                      ('file', None)):
+        s = copy.deepcopy(st)
+        m = ModelMeter(FakeClock(), seed=7)
+        if mod is not None:
+            mod(s, m)
+        else:
+            s['insertions'][1]['sha256'] = '0' * 64
+        col = collector8(m, FakeClock(), plan8(names))
+        try:
+            col.resume_check(dB, s)
+            raise AssertionError('%s: resume not refused' % what)
+        except R.Refused:
+            pass
+        check({c for _, c, _ in m.sent} <= {C['INFO'], C['OCAL_INFO']}, '%s: sent %r' % (what, {c for _, c, _ in m.sent}))
+    NOTES.append('h_off_resume: %d windows, %d insertions' % (len(wa), len(st['insertions'])))
+    return True
+
+
+def _warm_collector(z_fn, t_on=0.0):
+    clock = FakeClock()
+    m = ModelMeter(clock, z_fn=z_fn, t_on=t_on, kappa=0.2)
+    plan = plan8()
+    col = collector8(m, clock, plan)
+    col.check(tempfile.mkdtemp(prefix='ocal_run_h8_'))
+    col._prepare()
+    first = []
+    for f in plan.fis:
+        m.insert('r1k')
+        rec = None
+        col.autos8 = []
+        rec = col._auto(plan.parts[0], f, 0)
+        first.append(rec)
+    col.state = {'insertions': [{'index': 0, '_autos': first, 'round': 0}]}
+    col.autos8 = []
+    return col, m, clock
+
+
+@case
+def h_off_warmup():
+    """h-off-warmup: the run starts only when the meter has been on 30 min (STATE time) and the last five
+    readings lie within 30 ppm of their mean; a 1K still drifting 20 ppm per minute stops the run after
+    90 min with the readings."""
+    col, m, clock = _warm_collector(None, t_on=0.0)
+    col.warmup(col.plan.parts[0])
+    check(clock.now() >= 1800.0 - 1e-6, 'started after %.0f s' % clock.now())
+    drift = lambda name, fi, bias, t, mm: complex(1000.0 * (1.0 + 20e-6 * t / 60.0), 0.0)
+    col, m, clock = _warm_collector(drift, t_on=3600.0)
+    t0 = clock.now()
+    try:
+        col.warmup(col.plan.parts[0])
+        raise AssertionError('a drifting 1K passed the warm-up')
+    except R.Stopped as e:
+        check('warm-up' in str(e) and clock.now() - t0 >= 5400.0 - 61.0, 'stop %s after %.0f s' % (e, clock.now() - t0))
+    return True
+
+
+@case
+def h_off_link():
+    """h-off-link: after the warm-up the 1K reads 200 ppm above its first insertion at every fi: the link check
+    fails, repeats once after the rest of the 90 min and stops the run. [R3 fix] 200 ppm, not 100: the limit
+    is 3 SE of two single windows, and the 1K's autoranged cell (c8 1, V0 / I0 at 946 / 950 counts, s2 7.75 /
+    11.28) gives SE 37.2 ppm, limit 111.5 ppm, above the 100 ppm planted before (scratchpad r3fix/d8.py);
+    200 ppm is 5.4 SE of the formula, 2.4 SE beyond the limit at kappa 1 (power 0.99)."""
+    col, m, clock = _warm_collector(None, t_on=3600.0)
+    m.z_fn = lambda name, fi, bias, t, mm: complex(1000.0 * (1.0 + 200e-6), 0.0)
+    try:
+        col.warmup(col.plan.parts[0])
+        raise AssertionError('a shifted 1K passed the link check')
+    except R.Stopped as e:
+        check('link check' in str(e), str(e))
+    checks = [l for l in col.log.lines if l.get('event') == 'link check']
+    check(len(checks) == 2 and all(c['bad'] for c in checks), 'link checks %r' % checks)
+    return True
+
+
+@case
+def h_off_replan():
+    """h-off-replan: windows 2.32 x the formula's noise (KAPPA 2.32, the E14 upper quartile): after the first up
+    sweep the planner raises the windows of the cells predicted to fail (6, 9, 12 or 18), and after the third
+    insertion the time estimate beyond 1.1 x the approved time stops the run (D32); at KAPPA 0.71 nothing is
+    raised in the first insertion."""
+    clock = FakeClock()
+    m = ModelMeter(clock, kappa=2.32)
+    plan = plan8()
+    col0 = collector8(ModelMeter(FakeClock()), FakeClock(), plan)
+    est0 = col0.plan_time()
+    d = tempfile.mkdtemp(prefix='ocal_run_h8_')
+    plan = plan8(approved_h=est0 / 3600.0 * 1.05)
+    try:
+        col, _ = _run8(m, clock, plan, d)
+        raise AssertionError('the run completed')
+    except R.Stopped as e:
+        check('D32' in str(e), str(e))
+    st = _state_of(d)
+    with open(os.path.join(d, st['insertions'][0]['file'])) as fh:
+        raised = json.load(fh)['plan']['raised']
+    check(raised and all(w in R.RAISE_STEPS for _, _, _, w in raised), 'raised %r' % raised[:6])
+    clock = FakeClock()
+    m2 = ModelMeter(clock, kappa=0.71)
+    col2 = collector8(m2, clock, plan8(names=None))
+    col2.check(tempfile.mkdtemp(prefix='ocal_run_h8_'))
+    col2._prepare()
+    part = col2.plan.parts[0]
+    m2.insert(part.name)
+    a = col2._auto(part, 2, 0)
+    col2.read8[(part.name, 2)] = R.per_volt(a, a['c8'])[:2] + (a['c8'],)
+    col2._sweeps(part, 2, 0, R.pair_c8s(part, a['c8']), after_first=lambda: (col2._release(), col2.noise_update(2),
+                                                                                col2.planner(2)))
+    NOTES.append('h_off_replan: %d cells raised at KAPPA 2.32, %d at 0.71 after the 1K' % (len(raised), len(col2.raised)))
+    check(len(col2.raised) < len(raised), 'raised at 0.71 %d, at 2.32 %d' % (len(col2.raised), len(raised)))
+    col2.restore()
+    return True
+
+
+@case
+def h_off_dwell():
+    """h-off-dwell: H1 on the 1 ohm part: a rise of 200 ppm with a 20 s time constant after the drive goes to
+    1.1 V stops the run before its sweeps and names the part; a stable 1 ohm passes (no significant trend,
+    [R3 fix]) and its sweeps follow. [R3 fix] 200 ppm, not 100: the H1 window SD of r1 (V6 at 1078 counts)
+    is 114.6 ppm x kappa 0.3; 100 ppm gave a median t of 5.80 and stopped 485 of 500 simulated dwells
+    (scratchpad r3fix/d7.py), 200 ppm doubles t to about 11.6 against a family threshold near 3.5."""
+    def heat(name, fi, bias, t, mm):
+        if name == 'r1' and mm.lock is not None and mm.damp >= 1.0:
+            return complex(1.0 * (1.0 + 200e-6 * (1.0 - math.exp(-(t - mm.t_damp) / 20.0))), 0.0)
+        return complex(mm.values[name], 0.0)
+    clock = FakeClock()
+    m = ModelMeter(clock, z_fn=heat, kappa=0.3)
+    d = tempfile.mkdtemp(prefix='ocal_run_h8_')
+    try:
+        _run8(m, clock, plan8(), d)
+        raise AssertionError('the heating part passed H1')
+    except R.Stopped as e:
+        check('H1' in str(e) and 'r1' in str(e), str(e))
+    st = _state_of(d)
+    check([i['part'] for i in st['insertions']] == ['r1k'], 'insertions %r' % st['insertions'])
+    clock = FakeClock()
+    m = ModelMeter(clock, kappa=0.3)
+    d = tempfile.mkdtemp(prefix='ocal_run_h8_')
+    col = collector8(m, clock, plan8(), prompt=stop_at(m, 'r10'))
+    col.check(d)
+    col.backup(d, 'test')
+    try:
+        col.run8(d, 'test')
+        raise AssertionError('the run did not stop at r10')
+    except R.Aborted as e:
+        check(str(e) == 'interrupted', str(e))
+    st = _state_of(d)
+    with open(os.path.join(d, st['insertions'][1]['file'])) as fh:
+        doc = json.load(fh)
+    check(doc['h1'] and not doc['h1'][0]['significant'] and doc['h1'][0]['windows'] == 60
+          and any(w['kind'] == 'ladder' for w in doc['windows']), 'stable 1 ohm: %r' % doc['h1'])
+    return True
 
 
 def main():

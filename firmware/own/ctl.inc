@@ -203,7 +203,7 @@
                                                 @ except POWER_OFF
         .equ    ST_DEFER,       0xFF            @ handler result: the answer comes from the job
                                                 @ (or was made pending by job_answer already)
-        .equ    CAPS_ALL,       0x1FEFFFFF      @ capability bits 0..19 (bit 20, SETUP_LANGUAGE,
+        .equ    CAPS_ALL,       0x3FEFFFFF      @ capability bits 0..19 (bit 20, SETUP_LANGUAGE,
                                                 @ clear: English only), bit 21: SCREEN, LCR_SET,
                                                 @ HOLD, SETTINGS_SET, COMPARE_SET set directly
                                                 @ (revision 2), bits 22..24:
@@ -212,7 +212,12 @@
                                                 @ bit 25: CAP_CAL3 (the sweep of cal.s, stage 3,
                                                 @ revision 7); bit 26: CAP_OCAL (ocal.s); bit 27:
                                                 @ CAP_BOOTDIAG (boot.s, INFO 46..57, revision 17);
-                                                @ bit 28: CAP_OLEVEL (OCAL_LEVEL, ocal.s / meas.s)
+                                                @ bit 28: CAP_OLEVEL (OCAL_LEVEL, ocal.s / meas.s);
+                                                @ bit 29: CAP_OCAL_OFFS (section id 6, the
+                                                @ amplitude correction, ocal.s, revision 8)
+        .if     (CAPS_ALL & CAP_OCAL_OFFS) == 0
+        .error  "ctl.inc: CAPS_ALL lacks CAP_OCAL_OFFS"
+        .endif
         .equ    ID_CAL_TABLES,  0xFFFE          @ SETTING_CHANGED id: words changed in the
                                                 @ calibration tables (value = their number)
         .equ    V_SCALE,        0x2000119C      @ sorting nominal unit / scale index 0..3
