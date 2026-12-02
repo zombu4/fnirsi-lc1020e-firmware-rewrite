@@ -1662,12 +1662,22 @@ fn_08026570:
 @ Pushes r0-r2, reserves 4 bytes, copies the low halfword of the pushed r1 to
 @ [sp] (so the upper 16 bits of the loaded r2 are the unwritten stack word),
 @ sets r1 = 0x20, releases 16 bytes and tail-calls fn_08026342.
+@ Own build (revision 18c, B6): r2 = the value zero-extended (uxth), so the
+@ stored word is 0x0000vvvv and not the stale stack half; the five instructions
+@ fill the vendor's 20 bytes, the b.w stays at 0x0802658E.
 @ ----------------------------------------------------------------------------
 	.section .text.fn_0802657a,"ax",%progbits
 	.global fn_0802657a
 	.thumb_func
 	.type fn_0802657a, %function
 fn_0802657a:
+.ifdef OWN
+	mov.w	r3, r2			@ r3 = selector (third argument) for fn_08026342
+	uxth.w	r2, r1			@ r2 = value, bits 16..31 cleared (B6)
+	movs.w	r1, #0x20		@ r1 = key 0x20; flags set as by the vendor movs
+	nop.w				@ fill to the vendor's 20 bytes so the
+	nop.w				@ b.w below keeps its address 0x0802658E
+.else
 	push	{r0, r1, r2}
 	sub	sp, #4
 	mov	r3, r2
@@ -1676,6 +1686,7 @@ fn_0802657a:
 	ldr	r2, [sp]
 	movs	r1, #0x20
 	add	sp, #0x10
+.endif
 	b.w	fn_08026342
 
 @ ----------------------------------------------------------------------------
@@ -1699,6 +1710,8 @@ fn_08026592:
 @ r0 = object, r1 = value (16-bit), r2 = third argument; no return value.
 @ Pushes r0-r2, reserves 4 bytes, copies the low halfword of the pushed r1 to
 @ [sp], sets r1 = 0x30, releases 16 bytes and tail-calls fn_08026342.
+@ Own build (revision 18c, B6): r2 = the value zero-extended (uxth), as in
+@ fn_0802657a; the b.w stays at 0x080265B0.
 @ ----------------------------------------------------------------------------
 	.section .text.fn_0802659c,"ax",%progbits
 	.p2align 2
@@ -1706,6 +1719,13 @@ fn_08026592:
 	.thumb_func
 	.type fn_0802659c, %function
 fn_0802659c:
+.ifdef OWN
+	mov.w	r3, r2			@ r3 = selector (third argument) for fn_08026342
+	uxth.w	r2, r1			@ r2 = value, bits 16..31 cleared (B6)
+	movs.w	r1, #0x30		@ r1 = key 0x30; flags set as by the vendor movs
+	nop.w				@ fill to the vendor's 20 bytes so the
+	nop.w				@ b.w below keeps its address 0x080265B0
+.else
 	push	{r0, r1, r2}
 	sub	sp, #4
 	mov	r3, r2
@@ -1714,6 +1734,7 @@ fn_0802659c:
 	ldr	r2, [sp]
 	movs	r1, #0x30
 	add	sp, #0x10
+.endif
 	b.w	fn_08026342
 
 @ ----------------------------------------------------------------------------
@@ -1782,6 +1803,8 @@ fn_080265d2:
 @ r0 = object, r1 = value (16-bit), r2 = third argument; no return value.
 @ Pushes r0-r2, reserves 4 bytes, copies the low halfword of the pushed r1 to
 @ [sp], sets r1 = 0x47, releases 16 bytes and tail-calls fn_08026342.
+@ Own build (revision 18c, B6): r2 = the value zero-extended (uxth), as in
+@ fn_0802657a; the b.w stays at 0x080265F0.
 @ ----------------------------------------------------------------------------
 	.section .text.fn_080265dc,"ax",%progbits
 	.p2align 2
@@ -1789,6 +1812,13 @@ fn_080265d2:
 	.thumb_func
 	.type fn_080265dc, %function
 fn_080265dc:
+.ifdef OWN
+	mov.w	r3, r2			@ r3 = selector (third argument) for fn_08026342
+	uxth.w	r2, r1			@ r2 = value, bits 16..31 cleared (B6)
+	movs.w	r1, #0x47		@ r1 = key 0x47; flags set as by the vendor movs
+	nop.w				@ fill to the vendor's 20 bytes so the
+	nop.w				@ b.w below keeps its address 0x080265F0
+.else
 	push	{r0, r1, r2}
 	sub	sp, #4
 	mov	r3, r2
@@ -1797,6 +1827,7 @@ fn_080265dc:
 	ldr	r2, [sp]
 	movs	r1, #0x47
 	add	sp, #0x10
+.endif
 	b.w	fn_08026342
 
 @ ----------------------------------------------------------------------------
@@ -1824,12 +1855,21 @@ fn_080265f4:
 @ the low 16 bits of r2 are the low halfword of r1 and the upper 16 bits are
 @ the unwritten stack word. Sets r1 = 0x4d, releases the 16 bytes and
 @ tail-calls fn_08026342(r0, 0x4d, r2, r3).
+@ Own build (revision 18c, B6): r2 = the value zero-extended (uxth), as in
+@ fn_0802657a; the b.w stays at 0x08026612.
 @ ----------------------------------------------------------------------------
 	.section .text.fn_080265fe,"ax",%progbits
 	.global fn_080265fe
 	.thumb_func
 	.type fn_080265fe, %function
 fn_080265fe:
+.ifdef OWN
+	mov.w	r3, r2			@ r3 = selector (third argument) for fn_08026342
+	uxth.w	r2, r1			@ r2 = value, bits 16..31 cleared (B6)
+	movs.w	r1, #0x4d		@ r1 = key 0x4d; flags set as by the vendor movs
+	nop.w				@ fill to the vendor's 20 bytes so the
+	nop.w				@ b.w below keeps its address 0x08026612
+.else
 	push	{r0, r1, r2}
 	sub	sp, #4
 	mov	r3, r2
@@ -1838,6 +1878,7 @@ fn_080265fe:
 	ldr	r2, [sp]
 	movs	r1, #0x4d
 	add	sp, #0x10
+.endif
 	b.w	fn_08026342
 
 @ ----------------------------------------------------------------------------
@@ -2000,6 +2041,8 @@ fn_0802668a:
 @ r0 = object, r1 = value (16-bit), r2 = third argument; no return value.
 @ Pushes r0-r2, reserves 4 bytes, copies the low halfword of the pushed r1 to
 @ [sp], sets r1 = 0x55, releases 16 bytes and tail-calls fn_08026342.
+@ Own build (revision 18c, B6): r2 = the value zero-extended (uxth), as in
+@ fn_0802657a; the b.w stays at 0x080266A8.
 @ ----------------------------------------------------------------------------
 	.section .text.fn_08026694,"ax",%progbits
 	.p2align 2
@@ -2007,6 +2050,13 @@ fn_0802668a:
 	.thumb_func
 	.type fn_08026694, %function
 fn_08026694:
+.ifdef OWN
+	mov.w	r3, r2			@ r3 = selector (third argument) for fn_08026342
+	uxth.w	r2, r1			@ r2 = value, bits 16..31 cleared (B6)
+	movs.w	r1, #0x55		@ r1 = key 0x55; flags set as by the vendor movs
+	nop.w				@ fill to the vendor's 20 bytes so the
+	nop.w				@ b.w below keeps its address 0x080266A8
+.else
 	push	{r0, r1, r2}
 	sub	sp, #4
 	mov	r3, r2
@@ -2015,6 +2065,7 @@ fn_08026694:
 	ldr	r2, [sp]
 	movs	r1, #0x55
 	add	sp, #0x10
+.endif
 	b.w	fn_08026342
 
 @ ----------------------------------------------------------------------------

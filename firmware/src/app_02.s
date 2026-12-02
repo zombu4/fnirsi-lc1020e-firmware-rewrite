@@ -21,12 +21,14 @@
 @ in 0x200011c6, calls fn_0800af58, and when word 0x2000114c is 0 increments
 @ byte 0x200011c8 and calls fn_080093b8 with it, and returns 0; at 7 with
 @ 0x200011c8 at 3 or above it continues as in the last paragraph below.
-@ r0 above 3000: when byte 0x200011c6 is non-zero it is decremented,
+@ r0 above 3000 (above 3600 in the own build: the .ifdef OWN at 0x0800B072):
+@ when byte 0x200011c6 is non-zero it is decremented,
 @ fn_0800af58 is called and 0 is returned; at 0 with byte 0x200011c8 non-zero
 @ it stores 0 in 0x200011c6, calls fn_0800af58, and when word 0x2000114c is 0
 @ decrements byte 0x200011c8 and calls fn_080093b8 with it, and returns 0; at
 @ 0 with byte 0x200011c8 zero it continues as in the last paragraph below.
-@ r0 from 1500 to 3000 and the continuing cases: when word 0x2000114c is 0,
+@ r0 from 1500 to 3000 (to 3600 in the own build) and the continuing cases:
+@ when word 0x2000114c is 0,
 @ byte 0x200011c6 is above 3 and byte 0x200011c8 is below 3 it increments byte
 @ 0x200011c8, calls fn_080093b8 with it and returns 0; otherwise returns 1.
 @ ----------------------------------------------------------------------------

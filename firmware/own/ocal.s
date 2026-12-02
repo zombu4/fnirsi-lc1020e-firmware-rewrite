@@ -2229,8 +2229,9 @@ ocal_mon_get:
 @ ============================================================================
 
 @ ----------------------------------------------------------------------------
-@ ocal_raw - at every window close (meas_publish entry, before the hold test): the OCAL_RAW
-@   record: window number MO_SEQ, codes, lock 0 / 1, frequency, level, bias, N, class (bit 0;
+@ ocal_raw - at every window close (meas_publish entry, before the hold test), and for the
+@   overload record of a locked saturating cell every T_win (meas_acq, revision 18a B4: N 0, so
+@   A_V, A_I and Z_nom NaN): the OCAL_RAW record: window number MO_SEQ, codes, lock 0 / 1, frequency, level, bias, N, class (bit 0;
 @   bit 1 revision 8: the reference channel of meas_start is I), flags
 @   (bit 0 a saturated acquisition since the previous close, bit 1 the overload set published
 @   since then; both then cleared), Z_nom = K sum V' / sum I' (NaN when sum I' = 0),
@@ -2359,8 +2360,8 @@ ocal_raw:
 @ ----------------------------------------------------------------------------
 @ ocal_sat_note - r0 = the saturation bits of an acquisition whose codes did not change
 @   (meas_acq): any bit set marks the next raw record (flags bit 0). Changes r1.
-@ ocal_ovl_note - the overload set was published (meas_acq): the next raw record's flags
-@   bit 1. Changes r0, r1.
+@ ocal_ovl_note - the overload set was published, or a locked overload record follows (meas_acq):
+@   the next raw record's flags bit 1. Changes r0, r1.
 @ ocal_restart_take - r0 = 1 once after a commit or rollback loaded a record (meas_watch then
 @   restarts the settle, kind 0), else 0; clears it. Changes r1.
 @ ----------------------------------------------------------------------------

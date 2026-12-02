@@ -1859,7 +1859,12 @@ fn_0802aa00:
 	str r0, [sp, #0x8]
 	ldrh.w r0, [sp, #0x8]
 .L0802ab34:
+.ifdef OWN
+	str.w r0, [sp, #0x0]			@ B6 (18c critique S1): the whole word, upper half 0; r0 comes
+						@ from ldrh on all three paths here (0x0802AB34)
+.else
 	strh.w r0, [sp, #0x0]
+.endif
 	b.n .L0802aa82
 	.short 0x0000                       @ padding
 .L0802ab3c:

@@ -3,7 +3,8 @@
 tests o01..o29 of the area; o30 / o31 the event OCAL_CHANGED of PROTOCOL.md 10 / 16; o32..o35 the
 DAC test amplitude OCAL_LEVEL of PROTOCOL.md 16.6 (and o17's OCAL_LEVEL session); o50..o68 the
 amplitude correction of section id 6 OFFS (OWN_CAL_DESIGN.md revision 8 with 8a / 8b / 8c:
-R8.8, R8b.6 item 4, R8c.8), capability bit 29.
+R8.8, R8b.6 item 4, R8c.8), capability bit 29; o69 the overload record of a locked saturating cell
+(MEASUREMENT_FIX_DESIGN.md revision 18a, B4).
 
 Revision 8 cases: expected values come from the design's rules (record layout R8b.6 item 1, value
 rules R8.4 item 3 / R8b.6 item 2, lookup R8b.6 item 3, series R8c.6 item 6, reference term R8c.4,
@@ -52,7 +53,7 @@ Watches:
   The model has no read watch (unicorn read hooks are not used, meter_model.py header), so o22
   checks the section pointers and the walk's bound instead of the reads themselves.
 
-RUN LIMIT: the cases are 61 runs of this file at most (one per prefix; o01 is eight cases o01a..o01h,
+RUN LIMIT: the cases are 62 runs of this file at most (one per prefix; o01 is eight cases o01a..o01h,
 one per stage-1 input); o21 makes 674 commits in
 one DRig (each a small record), o03 / o05 about 150 cut runs; o53 about 400 ocal_gain calls.
 """
@@ -1328,7 +1329,8 @@ def o28_lock_with_lcr_set_and_hold():
     rig.run(1.0)
     # the cell next to the autoranged one (lower_cell), not a fixed (1, 1, 1): with 1 kohm at 10 kHz
     # that cell saturates both ADCs (2026-11-22: max 4095 / min 0 at every acquisition), so no
-    # window closes and OCAL_RAW's number cannot rise under hold
+    # window closes there; since revision 18a (B4, o69) a locked saturating cell gives an overload
+    # record every T_win instead, whose rising number would not show that windows close under hold
     cell = lower_cell(rig)
     check(rig.ask('OCAL_LOCK', cell)[0] == S_OK, 'lock')
     rig.run(0.5)                    # the lock's own code change (kind 6) is made before the hook
@@ -1355,6 +1357,71 @@ def o28_lock_with_lcr_set_and_hold():
     rig.run(2.5)
     w1 = u32(rig.ask_ok('OCAL_RAW'), 0)
     check(w1 > w0 and rig.rd(V_Z) == z0, 'hold: windows %d -> %d, |Z| changed %r' % (w0, w1, rig.rd(V_Z) != z0))
+    return True
+
+
+def raw_of(rig):
+    """The OCAL_RAW fields o69 judges (PROTOCOL.md 16.3 offsets): window, cell (c5, c6, c8), lock, N, flags,
+    Z_nom re, A_V, A_I, ADC2 maximum / minimum."""
+    d = rig.ask_ok('OCAL_RAW', size=64)
+    return dict(win=u32(d, 0), cell=bytes(d[4:7]), lock=d[7], n=struct.unpack_from('<H', d, 20)[0], flags=d[23],
+                zr=struct.unpack_from('<f', d, 24)[0], av=struct.unpack_from('<f', d, 32)[0],
+                ai=struct.unpack_from('<f', d, 36)[0], max2=struct.unpack_from('<H', d, 54)[0],
+                min2=struct.unpack_from('<H', d, 56)[0])
+
+
+@case
+def o69_locked_saturation_closes_overload_records():
+    """MEASUREMENT_FIX_DESIGN.md revision 18a B4 (18a.3): under OCAL_LOCK a cell whose acquisitions saturate closes
+    no window (meas_acq .Lac_same never reaches meas_win); from the third saturated acquisition in a row taken
+    after the settle time an overload record is taken every T_win (speed 0: 1 s): window + 1, the locked codes,
+    lock 1, N 0, flags bits 0 and 1, Z_nom, A_V and A_I NaN, the ADC2 extremes of the last acquisition. 1 kohm,
+    the autoranged cell, then the lock to (c5, 7, c8) of it. Input checked first: the live ADC2 words 0x200011D2
+    / D4 after the lock show maximum 4095 or minimum 0 (saturated). Expected: at least 2 new records in 3 s
+    (OCAL_RAW every 0.5 s), consecutive window numbers, each an overload record as above; then the lock to the
+    autoranged cell: after 3 s a window with N >= 3 and flags 0 and windows still closing 2 s later; the
+    release: after 3 s a record with lock 0 and N >= 3. On 6098963 the record stays the last close's
+    (scratchpad b4/o69_current.out)."""
+    rig = Ctl(source=DutSource('R', 1000.0), patch=ocal_patch()).up()
+    rig.run(1.5)
+    c = rig.rd(V_C5, 5)
+    check(c[1] < 7, 'autoranged c6 %d: no higher I gain to lock' % c[1])
+    sat = bytes((c[0], 7, c[3]))
+    st, d = rig.ask('OCAL_LOCK', sat)
+    check(st == S_OK, 'lock %r: status %d' % (tuple(sat), st))
+    w0 = u32(d, 0)
+    rig.run(0.5)
+    mx, mn = struct.unpack('<H', rig.rd(V_MAX2, 2))[0], struct.unpack('<H', rig.rd(V_MIN2, 2))[0]
+    check(mx >= 4095 or mn == 0, 'input: ADC2 maximum %d, minimum %d at %r: not saturated' % (mx, mn, tuple(sat)))
+    seen = [raw_of(rig)]
+    for k in range(5):
+        rig.run(0.5)
+        seen.append(raw_of(rig))
+    recs = []
+    for r in seen:
+        if r['win'] != w0 and (not recs or r['win'] != recs[-1]['win']):
+            recs.append(r)
+    check(len(recs) >= 2, 'saturated lock: window numbers %r (lock answer %d): fewer than 2 records'
+          % ([r['win'] for r in seen], w0))
+    check([r['win'] for r in recs] == list(range(recs[0]['win'], recs[0]['win'] + len(recs))) and recs[0]['win'] > w0,
+          'record windows %r (lock answer %d): not consecutive' % ([r['win'] for r in recs], w0))
+    for r in recs:
+        check(r['cell'] == sat and r['lock'] == 1 and r['n'] == 0 and r['flags'] & 3 == 3 and math.isnan(r['zr'])
+              and math.isnan(r['av']) and math.isnan(r['ai']) and (r['max2'] >= 4095 or r['min2'] == 0),
+              'overload record %r' % r)
+    ok = bytes((c[0], c[1], c[3]))
+    check(rig.ask('OCAL_LOCK', ok)[0] == S_OK, 'lock %r' % (tuple(ok),))
+    rig.run(3.0)
+    r = raw_of(rig)
+    check(r['cell'] == ok and r['lock'] == 1 and r['n'] >= 3 and r['flags'] == 0, 'in-band lock after it: %r' % r)
+    w1 = r['win']
+    rig.run(2.0)
+    check(raw_of(rig)['win'] > w1, 'in-band lock: windows stopped at %d' % w1)
+    check(rig.ask('OCAL_LOCK', b'\xff\xff\xff')[0] == S_OK, 'release')
+    rig.run(3.0)
+    r = raw_of(rig)
+    check(r['lock'] == 0 and r['n'] >= 3, 'after the release: %r' % r)
+    NOTES.append('o69: overload records %r of %r, then %r' % ([x['win'] for x in recs], tuple(sat), tuple(ok)))
     return True
 
 

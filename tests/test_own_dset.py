@@ -56,7 +56,7 @@ import sys
 import time
 
 from unicorn import UC_HOOK_MEM_WRITE, UC_HOOK_CODE
-from unicorn.arm_const import UC_ARM_REG_PC, UC_ARM_REG_R6
+from unicorn.arm_const import UC_ARM_REG_PC, UC_ARM_REG_R6, UC_ARM_REG_SP
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_own_control as T  # noqa: E402
@@ -1378,6 +1378,83 @@ def d08_cover_of_by_screen():
     for screen in (0, 1, 2, 3):
         check(cover_of(cap(screen), 0) == 0 and cover_of(cap(screen, attr=0), g) == 0
               and cover_of(cap(screen, count=0), g) == 0, 'screen %d: a 0 step is not "none"' % screen)
+    return True
+
+
+# ---------------------------------------------------------------- B6: the 16-bit style setters
+
+# Revision 18c (B6, MEASUREMENT_FIX_DESIGN.md): the setters that take a 16-bit value. The vendor code
+# stores the value's low halfword to [sp] and loads the word [sp], so the stored word's upper half is
+# whatever the stack held 14 bytes below the caller's sp (in the d05 failure the FPSCR 0x60000010 of an
+# interrupt frame, scratchpad/d05); the own build zero-extends (uxth). Object setters: r0 object,
+# r1 value, r2 selector, through fn_08026342 into the object's local style (fn_0801b418); style
+# setters: r0 style record, r1 value, through fn_08027280.
+OBJ_SETTERS = (('fn_0802657a', 0x20), ('fn_0802659c', 0x30), ('fn_080265dc', 0x47), ('fn_080265fe', 0x4D),
+               ('fn_08026694', 0x55))
+STYLE_SETTERS = (('fn_0802714a', 0x52), ('fn_08027170', 0x20), ('fn_0802718e', 0x30), ('fn_080271dc', 0x4D),
+                 ('fn_080271fa', 0x36), ('fn_08027392', 0x44), ('fn_080273de', 0x55))
+STALE = 0x60000010                              # the stale word of the d05 failure
+POISON = 0x40                                   # bytes below sp filled with STALE (the vendor reads sp - 16)
+
+
+def dcall(rig, name, *regs):
+    """name(r0..r3) in the stopped rig, the CPU context restored afterwards; returns r0."""
+    uc = rig.m.uc
+    ctx = uc.context_save()
+    r = rig.m.call(rig.s[name], *regs)
+    end = rig.m.st['end']
+    uc.context_restore(ctx)
+    check(end == 'return', '%s did not return: %r' % (name, end))
+    rig.m.st['end'] = None                      # the chip runs on (meter_model run_for)
+    return r
+
+
+def poison(rig):
+    """Fill the POISON bytes below the current sp with STALE; returns sp."""
+    sp = rig.m.uc.reg_read(UC_ARM_REG_SP)
+    for a in range(sp - POISON, sp, 4):
+        rig.wr(a, STALE)
+    check(rig.rd(sp - 16) == STALE, 'stack word sp - 16 not poisoned')
+    return sp
+
+
+@case
+def d09_style_setters_zero_extend():
+    """B6: each 16-bit setter, called with the stack below sp holding STALE and a value whose upper half
+    is set (0xBEEF5Axx), stores the word 0x00005Axx: the five object setters on the unit picture object
+    (word UNIT_PIC, selector 0; read back from its local style with fn_08026dc4), the seven style setters
+    on a cleared 8-byte style record from fn_08022b50 (one key: value word +0, key halfword +4, count
+    byte +7 = 1; and through fn_08026dc4)."""
+    rig = base()
+    obj = rig.rd(UNIT_PIC)
+    check(in_heap(obj), 'unit picture object 0x%08X not in the GUI heap' % obj)
+    out = dcall(rig, 'fn_08022b50', 8)
+    rec = dcall(rig, 'fn_08022b50', 8)
+    def block(p):                               # an 8-byte block inside the GUI heap (any alignment)
+        return HEAP[0] <= p <= HEAP[0] + HEAP[1] - 8
+    check(block(out) and block(rec), 'heap blocks 0x%08X 0x%08X' % (out, rec))
+    for name, key in OBJ_SETTERS:
+        v = 0xBEEF5A00 | key
+        poison(rig)
+        dcall(rig, name, obj, v, 0)
+        st = dcall(rig, 'fn_0801b418', obj, 0)
+        check(block(st), '%s: local style 0x%08X not in the GUI heap' % (name, st))
+        rig.wr(out, 0xFFFFFFFF)
+        r = dcall(rig, 'fn_08026dc4', st, key, out)
+        check(r == 1 and rig.rd(out) == v & 0xFFFF, '%s key 0x%02X: lookup %r, stored word 0x%08X, want 0x%08X'
+              % (name, key, r, rig.rd(out), v & 0xFFFF))
+    for name, key in STYLE_SETTERS:
+        v = 0xBEEF5A00 | key
+        rig.wr(rec, bytes(8))
+        poison(rig)
+        dcall(rig, name, rec, v)
+        check(rig.rd(rec) == v & 0xFFFF and rig.rd16(rec + 4) == key and rig.rd8(rec + 7) == 1,
+              '%s key 0x%02X: record %s, want word 0x%08X' % (name, key, rig.rd(rec, 8).hex(), v & 0xFFFF))
+        rig.wr(out, 0xFFFFFFFF)
+        r = dcall(rig, 'fn_08026dc4', rec, key, out)
+        check(r == 1 and rig.rd(out) == v & 0xFFFF, '%s key 0x%02X: lookup %r, word 0x%08X'
+              % (name, key, r, rig.rd(out)))
+    NOTES.append('d09: %d object setters, %d style setters zero-extend' % (len(OBJ_SETTERS), len(STYLE_SETTERS)))
     return True
 
 

@@ -581,10 +581,20 @@ class Collector(object):
             d['hex'] = hx
         self._log(verdict=verdict, **d)
 
+    def _overload_rec(self, rec, cell):
+        """True for the firmware's overload record of a locked, saturating cell (PROTOCOL.md 16.3,
+        revision 18a B4): N 0, flags bit 1, the locked cell."""
+        return cell is not None and rec.n == 0 and bool(rec.flags & 2) and cell_of(rec) == tuple(cell)
+
     def _reading(self, ref, limit, rule, fi, li, part, codes=None, ovl_base=None):
         """One judged window after ref with the carry-over rule: the window ref + 1 exactly with
         flags != 0 is skipped once and the next window judged (the limit starts again for it); a first
-        record with window > ref + 1 is judged as it is. Returns (verdict, rec)."""
+        record with window > ref + 1 is judged as it is. While locked, the overload record of the
+        locked cell (N 0, flags bit 1) gives 'overload' at once, before the carry-over skip. For the
+        rules 'auto' and 'auto-terminal' (revision 18a.5) a candidate is judged only when the next
+        record (window + 1) carries the same cell (c8, c6, c5): the later record of the pair is
+        judged; otherwise the candidate is skipped and the next record is the candidate, all within
+        `limit` from the first candidate ('no window' after it). Returns (verdict, rec)."""
         retried = False
         while True:
             rec, hx = self._wait(ref, limit, ovl_base)
@@ -594,15 +604,46 @@ class Collector(object):
             if rec == 'overload':
                 self._decide('overload')
                 return 'overload', None
+            if self.locked and self._overload_rec(rec, codes):
+                self._decide('overload', rec, hx)
+                return 'overload', rec
             if not retried and rec.window == (ref + 1) & MASK32 and rec.flags:
                 self._decide('skipped: flags %d in window ref + 1 (they may predate the change)' % rec.flags, rec, hx)
                 retried = True
                 ref = rec.window
                 continue
+            if rule in ('auto', 'auto-terminal'):
+                rec, hx = self._confirmed(rec, hx, limit)
+                if rec is None:
+                    self._decide('no window', limit=limit)
+                    return 'no window', None
             v = judge(rec, rule, fi, self.lbits[li], self.bbits[0], codes=codes, zero_ok=part.kind == 'short',
                       keep_min=self.plan.keep_min)
             self._decide(v, rec, hx)
             return v, rec
+
+    def _confirmed(self, cand, hx, limit):
+        """Revision 18a.5: the autoranged record of a steady cell. The firmware may move the cell one
+        history bucket after a change (up to about 0.77 s at 60 Hz), so a window can close in the
+        cell left behind. A candidate counts only when the next record (window + 1) carries the same
+        cell; then that later record (rec, hx) is returned. Otherwise the candidate is skipped and
+        the record read is the next candidate. (None, None) when `limit` (counted from the first
+        candidate) runs out."""
+        t0 = self.clock.now()
+        while True:
+            left = limit - (self.clock.now() - t0)
+            if left <= 0:
+                return None, None
+            nxt, nhx = self._wait(cand.window, left)
+            if nxt is None:
+                return None, None
+            if nxt.window == (cand.window + 1) & MASK32 and cell_of(nxt) == cell_of(cand):
+                return nxt, nhx
+            if nxt.window != (cand.window + 1) & MASK32:
+                self._decide('skipped: window + 1 not read (window %d came next)' % nxt.window, cand, hx)
+            else:
+                self._decide('skipped: cell changed after it (to %r)' % (cell_of(nxt),), cand, hx)
+            cand, hx = nxt, nhx
 
     def _expect_state(self, fi, li):
         """STATE after a point: a field the collector did not set, or a lost lock, aborts."""
@@ -1454,7 +1495,9 @@ class SweepCollector(Collector):
 
     def _windows(self, cell, w, ref, drive, fi, li, bias, limit=None):
         """The w kept windows of a lock after ref (R5.6 carry-over rule; 7a S5: the test amplitude bits
-        equal the drive sent): (kept records, their clock times, flagged records)."""
+        equal the drive sent): (kept records, their clock times, flagged records). The overload record
+        of the locked cell (N 0, flags bit 1; revision 18a B4) is logged 'overload', put in the flagged
+        records and ends the wait."""
         db = f32bits(drive) if drive else 0
         lb, bb = self.lbits[li], self.bbits[bias]
         limit = limit if limit is not None else self.plan.t_cell * (w + 2)
@@ -1471,6 +1514,12 @@ class SweepCollector(Collector):
             last = rec.window
             if f32bits(rec.tamp) != db:
                 continue
+            if self._overload_rec(rec, cell):
+                # revision 18a B4: the locked cell saturates and closes no window; its overload record
+                # ends the wait (before the carry-over skip: it is often window ref + 1)
+                self._decide('overload', rec, hx)
+                flagged.append(rec)
+                break
             if not carried and rec.window == (ref + 1) & MASK32 and rec.flags:
                 carried = True
                 self._decide('skipped: flags %d in window ref + 1' % rec.flags, rec, hx)

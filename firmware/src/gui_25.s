@@ -972,7 +972,12 @@ fn_08026f20:
 	ldrh.w	r0, [sp, #4]		@ keep the low 16 bits
 	str	r0, [sp, #4]
 	ldrh.w	r0, [sp, #4]
+.ifdef OWN
+	str.w	r0, [sp]		@ B6 (18c critique S1): the whole word, upper half 0 (r0 from the
+					@ ldrh.w above); .L08026fa4 returns [sp] as a word (0x08026FCC)
+.else
 	strh.w	r0, [sp]
+.endif
 	b.n	.L08026fa4
 .L08026fd2:
 	str	r1, [sp]		@ 0xff
@@ -1236,16 +1241,27 @@ fn_08027142:
 	b.w	fn_08027280
 
 @ ----------------------------------------------------------------------------
-@ fn_0802714a - r0 = object, r1 = 16-bit value; no return value.
-@ Stores the halfword from the stack frame (the argument saved by push),
-@ passes it zero-extended in r2 with r1 = 0x52 and branches to fn_08027280
-@ (key 0x52, 16-bit value).
+@ fn_0802714a - r0 = style record, r1 = 16-bit value; no return value.
+@ Pushes r0, r1, reserves 8 bytes, copies the low halfword of the pushed r1 to
+@ [sp] and loads r2 = word [sp]: the upper 16 bits of r2 are the unwritten
+@ stack half (not zero-extended). Sets r1 = 0x52, releases 16 bytes and
+@ branches to fn_08027280 (key 0x52).
+@ Own build (revision 18c, B6): r2 = the value zero-extended (uxth), so the
+@ stored word is 0x0000vvvv; the five instructions fill the vendor's 18 bytes,
+@ the b.w stays at 0x0802715C.
 @ ----------------------------------------------------------------------------
 	.section .text.fn_0802714a,"ax",%progbits
 	.global fn_0802714a
 	.thumb_func
 	.type fn_0802714a, %function
 fn_0802714a:
+.ifdef OWN
+	uxth.w	r2, r1			@ r2 = value, bits 16..31 cleared (B6)
+	movs.w	r1, #0x52		@ r1 = key 0x52; flags set as by the vendor movs
+	nop.w				@ fill to the vendor's 18 bytes so the
+	nop.w				@ b.w below keeps its address
+	nop				@ 0x0802715C
+.else
 	push	{r0, r1}
 	sub	sp, #8
 	ldrh.w	r1, [sp, #0xc]
@@ -1253,6 +1269,7 @@ fn_0802714a:
 	ldr	r2, [sp]
 	movs	r1, #0x52
 	add	sp, #0x10
+.endif
 	b.w	fn_08027280
 
 @ ----------------------------------------------------------------------------
@@ -1284,14 +1301,24 @@ fn_08027168:
 	b.w	fn_08027280
 
 @ ----------------------------------------------------------------------------
-@ fn_08027170 - r0 = object, r1 = 16-bit value; no return value.
-@ Zero-extends the halfword and calls fn_08027280 with key 0x20.
+@ fn_08027170 - r0 = style record, r1 = 16-bit value; no return value.
+@ The sequence of fn_0802714a with key 0x20: r2 = the low halfword of r1 with
+@ the unwritten stack half above it, then fn_08027280.
+@ Own build (revision 18c, B6): r2 = the value zero-extended (uxth); the b.w
+@ stays at 0x08027182.
 @ ----------------------------------------------------------------------------
 	.section .text.fn_08027170,"ax",%progbits
 	.global fn_08027170
 	.thumb_func
 	.type fn_08027170, %function
 fn_08027170:
+.ifdef OWN
+	uxth.w	r2, r1			@ r2 = value, bits 16..31 cleared (B6)
+	movs.w	r1, #0x20		@ r1 = key 0x20; flags set as by the vendor movs
+	nop.w				@ fill to the vendor's 18 bytes so the
+	nop.w				@ b.w below keeps its address
+	nop				@ 0x08027182
+.else
 	push	{r0, r1}
 	sub	sp, #8
 	ldrh.w	r1, [sp, #0xc]
@@ -1299,6 +1326,7 @@ fn_08027170:
 	ldr	r2, [sp]
 	movs	r1, #0x20
 	add	sp, #0x10
+.endif
 	b.w	fn_08027280
 
 @ ----------------------------------------------------------------------------
@@ -1315,14 +1343,24 @@ fn_08027186:
 	b.w	fn_08027280
 
 @ ----------------------------------------------------------------------------
-@ fn_0802718e - r0 = object, r1 = 16-bit value; no return value.
-@ Zero-extends the halfword and calls fn_08027280 with key 0x30.
+@ fn_0802718e - r0 = style record, r1 = 16-bit value; no return value.
+@ The sequence of fn_0802714a with key 0x30: r2 = the low halfword of r1 with
+@ the unwritten stack half above it, then fn_08027280.
+@ Own build (revision 18c, B6): r2 = the value zero-extended (uxth); the b.w
+@ stays at 0x080271A0.
 @ ----------------------------------------------------------------------------
 	.section .text.fn_0802718e,"ax",%progbits
 	.global fn_0802718e
 	.thumb_func
 	.type fn_0802718e, %function
 fn_0802718e:
+.ifdef OWN
+	uxth.w	r2, r1			@ r2 = value, bits 16..31 cleared (B6)
+	movs.w	r1, #0x30		@ r1 = key 0x30; flags set as by the vendor movs
+	nop.w				@ fill to the vendor's 18 bytes so the
+	nop.w				@ b.w below keeps its address
+	nop				@ 0x080271A0
+.else
 	push	{r0, r1}
 	sub	sp, #8
 	ldrh.w	r1, [sp, #0xc]
@@ -1330,6 +1368,7 @@ fn_0802718e:
 	ldr	r2, [sp]
 	movs	r1, #0x30
 	add	sp, #0x10
+.endif
 	b.w	fn_08027280
 
 @ ----------------------------------------------------------------------------
@@ -1433,14 +1472,24 @@ fn_080271d4:
 	b.w	fn_08027280
 
 @ ----------------------------------------------------------------------------
-@ fn_080271dc - r0 = object, r1 = 16-bit value; no return value.
-@ Zero-extends the halfword and calls fn_08027280 with key 0x4d.
+@ fn_080271dc - r0 = style record, r1 = 16-bit value; no return value.
+@ The sequence of fn_0802714a with key 0x4d: r2 = the low halfword of r1 with
+@ the unwritten stack half above it, then fn_08027280.
+@ Own build (revision 18c, B6): r2 = the value zero-extended (uxth); the b.w
+@ stays at 0x080271EE.
 @ ----------------------------------------------------------------------------
 	.section .text.fn_080271dc,"ax",%progbits
 	.global fn_080271dc
 	.thumb_func
 	.type fn_080271dc, %function
 fn_080271dc:
+.ifdef OWN
+	uxth.w	r2, r1			@ r2 = value, bits 16..31 cleared (B6)
+	movs.w	r1, #0x4d		@ r1 = key 0x4d; flags set as by the vendor movs
+	nop.w				@ fill to the vendor's 18 bytes so the
+	nop.w				@ b.w below keeps its address
+	nop				@ 0x080271EE
+.else
 	push	{r0, r1}
 	sub	sp, #8
 	ldrh.w	r1, [sp, #0xc]
@@ -1448,6 +1497,7 @@ fn_080271dc:
 	ldr	r2, [sp]
 	movs	r1, #0x4d
 	add	sp, #0x10
+.endif
 	b.w	fn_08027280
 
 @ ----------------------------------------------------------------------------
@@ -1464,14 +1514,24 @@ fn_080271f2:
 	b.w	fn_08027280
 
 @ ----------------------------------------------------------------------------
-@ fn_080271fa - r0 = object, r1 = 16-bit value; no return value.
-@ Zero-extends the halfword and calls fn_08027280 with key 0x36.
+@ fn_080271fa - r0 = style record, r1 = 16-bit value; no return value.
+@ The sequence of fn_0802714a with key 0x36: r2 = the low halfword of r1 with
+@ the unwritten stack half above it, then fn_08027280.
+@ Own build (revision 18c, B6): r2 = the value zero-extended (uxth); the b.w
+@ stays at 0x0802720C.
 @ ----------------------------------------------------------------------------
 	.section .text.fn_080271fa,"ax",%progbits
 	.global fn_080271fa
 	.thumb_func
 	.type fn_080271fa, %function
 fn_080271fa:
+.ifdef OWN
+	uxth.w	r2, r1			@ r2 = value, bits 16..31 cleared (B6)
+	movs.w	r1, #0x36		@ r1 = key 0x36; flags set as by the vendor movs
+	nop.w				@ fill to the vendor's 18 bytes so the
+	nop.w				@ b.w below keeps its address
+	nop				@ 0x0802720C
+.else
 	push	{r0, r1}
 	sub	sp, #8
 	ldrh.w	r1, [sp, #0xc]
@@ -1479,6 +1539,7 @@ fn_080271fa:
 	ldr	r2, [sp]
 	movs	r1, #0x36
 	add	sp, #0x10
+.endif
 	b.w	fn_08027280
 
 @ ----------------------------------------------------------------------------
@@ -1816,14 +1877,24 @@ fn_0802738a:
 	b.w	fn_08027280
 
 @ ----------------------------------------------------------------------------
-@ fn_08027392 - r0 = object, r1 = 16-bit value; no return value.
-@ Zero-extends the halfword and calls fn_08027280 with key 0x44.
+@ fn_08027392 - r0 = style record, r1 = 16-bit value; no return value.
+@ The sequence of fn_0802714a with key 0x44: r2 = the low halfword of r1 with
+@ the unwritten stack half above it, then fn_08027280.
+@ Own build (revision 18c, B6): r2 = the value zero-extended (uxth); the b.w
+@ stays at 0x080273A4.
 @ ----------------------------------------------------------------------------
 	.section .text.fn_08027392,"ax",%progbits
 	.global fn_08027392
 	.thumb_func
 	.type fn_08027392, %function
 fn_08027392:
+.ifdef OWN
+	uxth.w	r2, r1			@ r2 = value, bits 16..31 cleared (B6)
+	movs.w	r1, #0x44		@ r1 = key 0x44; flags set as by the vendor movs
+	nop.w				@ fill to the vendor's 18 bytes so the
+	nop.w				@ b.w below keeps its address
+	nop				@ 0x080273A4
+.else
 	push	{r0, r1}
 	sub	sp, #8
 	ldrh.w	r1, [sp, #0xc]
@@ -1831,6 +1902,7 @@ fn_08027392:
 	ldr	r2, [sp]
 	movs	r1, #0x44
 	add	sp, #0x10
+.endif
 	b.w	fn_08027280
 
 @ ----------------------------------------------------------------------------
@@ -1908,14 +1980,24 @@ fn_080273d6:
 	b.w	fn_08027280
 
 @ ----------------------------------------------------------------------------
-@ fn_080273de - r0 = object, r1 = 16-bit value; no return value.
-@ Zero-extends the halfword and calls fn_08027280 with key 0x55.
+@ fn_080273de - r0 = style record, r1 = 16-bit value; no return value.
+@ The sequence of fn_0802714a with key 0x55: r2 = the low halfword of r1 with
+@ the unwritten stack half above it, then fn_08027280.
+@ Own build (revision 18c, B6): r2 = the value zero-extended (uxth); the b.w
+@ stays at 0x080273F0.
 @ ----------------------------------------------------------------------------
 	.section .text.fn_080273de,"ax",%progbits
 	.global fn_080273de
 	.thumb_func
 	.type fn_080273de, %function
 fn_080273de:
+.ifdef OWN
+	uxth.w	r2, r1			@ r2 = value, bits 16..31 cleared (B6)
+	movs.w	r1, #0x55		@ r1 = key 0x55; flags set as by the vendor movs
+	nop.w				@ fill to the vendor's 18 bytes so the
+	nop.w				@ b.w below keeps its address
+	nop				@ 0x080273F0
+.else
 	push	{r0, r1}
 	sub	sp, #8
 	ldrh.w	r1, [sp, #0xc]
@@ -1923,6 +2005,7 @@ fn_080273de:
 	ldr	r2, [sp]
 	movs	r1, #0x55
 	add	sp, #0x10
+.endif
 	b.w	fn_08027280
 
 @ ----------------------------------------------------------------------------

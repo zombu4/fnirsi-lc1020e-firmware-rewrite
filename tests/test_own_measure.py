@@ -43,13 +43,21 @@ Probes (hooks of this file, Probe below), each record with the emulated time:
     0x200163A7 before main, RAM only, before own_load.
 
 Expected values come from the specification text, the DUT model (z) or the captured buffers (float64
-recomputation), each named per check. RUN LIMIT: the cases are 26 runs of this file at most (one per
-case prefix: m01..m14, m17, m18a..m18e, m19..m21, m22a, m22b, p01); the cases themselves start at most a few rigs each.
+recomputation), each named per check. RUN LIMIT: the cases are 44 runs of this file at most (one per
+case prefix: m01..m14, m17, m18a..m18e, m19..m21, m22a, m22b, m23a..m23k, m23la..m23ld, m23ma..m23mc, p01); the
+cases themselves start at most a few rigs each.
+m23a..m23k (MEASUREMENT_FIX_DESIGN.md revision 18 / 18a, the deterministic auto-ranging) seed through
+OCAL_LOCK over USB; m23h needs, and m23a also runs when given, MEAS_OLD=<the firmware/build/own directory of
+commit 6098963> (APP_OWN.bin and app_own.elf) in the environment: the same input on that build.
+m23la..m23lc, m23ma..m23mc (revision 18b, the 100 kHz p-p scale of meas_acq: bug B5 and the 100 kHz hysteresis
+band; PhaseAmp sets the sample grid's offset d from the crest); m23ld needs MEAS_18A=<the revision 18a build
+directory> (APP_OWN.bin with CRC-32 0xcbb2a776, app_own.elf): m23l's input on that build, where B5 shows.
 """
 
 import cmath
 import math
 import os
+import re
 import struct
 import sys
 import zlib
@@ -61,7 +69,7 @@ from unicorn.arm_const import (UC_ARM_REG_PC, UC_ARM_REG_LR, UC_ARM_REG_R0, UC_A
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_own_control as T  # noqa: E402
 from test_own_control import Ctl, KeyPad, check, f32, block_with, copy_image  # noqa: E402
-from meter_model import Meter, VENDOR_APP, SET_A, SET_B, nm, REPO  # noqa: E402
+from meter_model import Meter, VENDOR_APP, SET_A, SET_B, nm, REPO, APP, APP_END  # noqa: E402
 from measure_model import MeasurePath, DutSource, TIM1, TIM6, RANGE_OHM, GAIN  # noqa: E402
 from usb_host import UsbDevice  # noqa: E402
 
@@ -99,6 +107,16 @@ FREQS = (100, 120, 1000, 10000, 100000)
 def case(fn):
     CASES.append(fn)
     return fn
+
+
+MEAS_S = os.path.join(REPO, 'firmware', 'own', 'meas.s')
+
+
+def meas_equ(name):
+    """An .equ of firmware/own/meas.s (a number), read from the source, not assumed."""
+    m = re.search(r'^\s*\.equ\s+%s,\s*(0[xX][0-9a-fA-F]+|\d+)\b' % name, open(MEAS_S).read(), re.M)
+    check(m is not None, '%s: no numeric .equ in %s' % (name, MEAS_S))
+    return int(m.group(1), 0)
 
 
 def u32f(v):
@@ -227,12 +245,18 @@ def settings(**words):
     return block_with(**{'0x%08x' % names[k]: v for k, v in words.items()})
 
 
-def own_rig(source, block=None, usb=False, keys_at_start=0, panel=False, **words):
+def own_rig(source, block=None, usb=False, keys_at_start=0, panel=False, image=None, **words):
     """Our build with the settings block (block or settings(**words)) in copies A and B, the table watch
     and the probe armed from reset, run to the main loop; panel: the panel model logs every RAMWR window
-    (test_own_control.Panel)."""
+    (test_own_control.Panel); image: a firmware/build/own directory of another commit (APP_OWN.bin and
+    app_own.elf) put in place of ours, the application area erased first (m23h: the 6098963 build)."""
     blk = block if block is not None else settings(**words)
-    rig = Ctl(a=copy_image(blk, 2), b=copy_image(blk, 1), usb=usb, source=source, panel=panel)
+    def other_image(m):
+        m.put(APP, b'\xff' * (APP_END - APP))
+        m.load_own(os.path.join(image, 'APP_OWN.bin'), os.path.join(image, 'app_own.elf'))
+    rig = Ctl(a=copy_image(blk, 2), b=copy_image(blk, 1), usb=usb, source=source, panel=panel,
+              patch=other_image if image is not None else None)
+    rig.s = rig.m.app_sym                 # the symbols of the image in use (Ctl read them before the patch)
     rig.block = blk
     rig.vendor = False
     rig.watch = TableWatch(rig)
@@ -865,13 +889,24 @@ def m05_outliers_and_part_change():
     check(any(p['cls'] == 0 for p in rig.probe.pubs) and rig.probe.normal(sw['b'] + 0.5), 'm05 open: classes not both seen')
     rig.watch.check(what='m05 open')
     # noise-limited open at 100 Hz: I amplitude 0.3 count at code 7 / range 100 kohm, noise +-3 (sigma 1.73)
+    # The gaps are judged from the first close after the last code change: the ranging walk of an open at
+    # 100 Hz ends at about 2.5 s since revision 18a (RH_N 24: one history bucket of 24 acquisitions before a
+    # x2 step up, MEASUREMENT_FIX_DESIGN.md 18a S-5), at about 1.4 s on 6098963. Input checked first: the codes
+    # change no more after that point, and at least 4 windows close after it.
     rig = own_rig(DutSource('R', 4.5e10, noise_lsb=3.0), freq=100)
-    rig.run(4.0)
-    ts = [p['t'] for p in rig.probe.pubs if p['t'] > 1.5]
+    log_codes(rig)
+    rig.run(5.0)
+    check(rig.code_log, 'm05 100 Hz open input: no code change logged')
+    t_set = max(t for t, a, v in rig.code_log)
+    check(t_set < 3.0, 'm05 100 Hz open input: the codes still change at %.3f s' % t_set)
+    first = [p['t'] for p in rig.probe.pubs if p['t'] > t_set]
+    check(len(first) >= 5, 'm05 100 Hz open input: %d windows after the last code change at %.3f s'
+          % (len(first), t_set))
+    ts = first[1:]                                # from the first close in the steady codes
     gaps = [b - a for a, b in zip(ts, ts[1:])]
     lim = 0.5 + 0.011 + 2 * rig.probe.acq_interval()  # as p01: timed from the previous close
     check(len(gaps) >= 3 and all(0.489 <= g <= lim for g in gaps), 'm05 100 Hz open: window gaps %r (limit %.3f)' % (gaps, lim))
-    check(all(p['cls'] == 0 for p in rig.probe.pubs if p['t'] > 1.5), 'm05 100 Hz open: not noise-limited')
+    check(all(p['cls'] == 0 for p in rig.probe.pubs if p['t'] > t_set), 'm05 100 Hz open: not noise-limited')
     NOTES.append('m05 100 Hz open: %d windows, gaps %.3f..%.3f s, N %r' % (len(ts), min(gaps), max(gaps),
                  [p['n'] for p in rig.probe.pubs[-3:]]))
     rig.watch.check(what='m05 100 Hz open')
@@ -1184,8 +1219,9 @@ def m11_contract():
     window closes and the S1.8 hunting rule publishes the set): the 1e10 / -400 set after 2 s, 1 to 3 times
     in 5 s and at least 2 s apart, then 0x20001208 = 0. Until S1.6 revision 8 the input was a fixed I p-p of
     1400 on even and 3700 on odd c6 codes; with revision 8 an even code is held after the step down (the
-    history keeps 3700 / 2 = 1850 > 1500), the ranging settles and that input no longer reaches the
-    no-reading path. MEASURE_DONE (event 0x95) once per window whose |Z| / theta bits changed (USB, DTR
+    history keeps 3700 / 2 = 1850 > 1500, the RH_LIM of revision 8), the ranging settles and that input no
+    longer reaches the no-reading path. Revision 18: the step-up limit is RH_LIM of meas.s (1750); the
+    values below hold for it. MEASURE_DONE (event 0x95) once per window whose |Z| / theta bits changed (USB, DTR
     set)."""
     for src, name in ((DutSource('R', 1000.0, noise_lsb=0.5), 'R 1 kohm'), (DutSource('C', 100e-9, noise_lsb=0.5), 'C 100 nF'),
                       (DutSource('R', 2e6, noise_lsb=0.5), 'R 2 Mohm')):
@@ -1207,10 +1243,11 @@ def m11_contract():
     half, a_hi, a_lo = 0.25, 15.0, 3.75
     pp = lambda a, c6: 2 * a * 2 ** c6 * RANGE_OHM[1] / 100.0          # AmpSource I p-p at c8 = 1
     # input property, by the firmware's criteria (band 1500..3600, a step up only with the history at most
-    # 1500): high half: c6 5 above the band, c6 4 above it, c6 3 in band; low half: c6 3 and c6 4 below 1500
-    # with the scaled history of the low half at most 1500, c6 5 in band; the half period below T_win
+    # RH_LIM): high half: c6 5 above the band, c6 4 above it, c6 3 in band; low half: c6 3 and c6 4 below 1500
+    # with the scaled history of the low half at most RH_LIM, c6 5 in band; the half period below T_win
+    rh_lim = meas_equ('RH_LIM')
     check(pp(a_hi, 5) > 3600 and pp(a_hi, 4) > 3600 and 1500 <= pp(a_hi, 3) <= 3600 and pp(a_lo, 3) < 1500
-          and pp(a_lo, 4) < 1500 and pp(a_lo, 3) * 2 <= 1500 and 1500 <= pp(a_lo, 5) <= 3600 and half < 0.5,
+          and pp(a_lo, 4) < 1500 and pp(a_lo, 3) * 2 <= rh_lim and 1500 <= pp(a_lo, 5) <= 3600 and half < 0.5,
           'm11 no reading input: p-p %r' % [pp(a, c) for a in (a_hi, a_lo) for c in (3, 4, 5)])
     sq = lambda t: a_hi if int(t / half) % 2 == 0 else a_lo
     rig = own_rig(AmpSource(1000.0, sq, 0.0), range=2)
@@ -1897,11 +1934,12 @@ def meter_noise(what, r_lo, r_hi, lo, level):
     Input checked first (a second source of the same model, 400 acquisitions per code, c8 3), by the
     firmware's criteria: at lo at least 30 % below 1500 (three in a row at least 2.7 %: the band rule of
     S1.6 steps up) and none above 3600; at lo + 1 at least 10 % above 3600 (three in a row 0.1 %: it steps
-    down); every block of 50 consecutive acquisitions at lo has a p-p maximum above 1500 (no history
-    bucket at lo allows the step up when a bucket holds at least 50 acquisitions: checked after the run, 110
-    ms at the median interval of the used acquisitions). Expected from 3 s to 8 s: c5, c6, c8 unchanged, c6
+    down); every block of 50 consecutive acquisitions at lo has a p-p maximum above RH_LIM (meas.s, 1750
+    since revision 18: no history bucket at lo allows the step up when a bucket holds at least 50
+    acquisitions: checked after the run, 110 ms at the median interval of the used acquisitions). Expected from 3 s to 8 s: c5, c6, c8 unchanged, c6
     = lo, c8 = 3; at least 4 normal windows (T_win 1 s) and no no-reading or overload set; no output word
-    NaN; the I history maximum (MF_RHI, the larger bucket) above 1500 at every publish entry."""
+    NaN; the I history maximum (MF_RHI, the larger bucket) above RH_LIM at every publish entry."""
+    rh_lim = meas_equ('RH_LIM')
     p = MeterNoise(r_lo, r_hi, seed=77)
     p.s = 987654321
     at_lo = [pp_of(p.acq(lo, 3)) for _ in range(400)]
@@ -1910,7 +1948,7 @@ def meter_noise(what, r_lo, r_hi, lo, level):
     f_over = sum(1 for x in at_lo if x > 3600) / 400.0
     f_hi = sum(1 for x in at_hi if x > 3600) / 400.0
     blocks = [max(at_lo[k:k + 50]) for k in range(0, 400, 50)]
-    check(f_lo >= 0.3 and f_over == 0 and f_hi >= 0.1 and min(blocks) > 1500,
+    check(f_lo >= 0.3 and f_over == 0 and f_hi >= 0.1 and min(blocks) > rh_lim,
           '%s input: at c6 %d below 1500 %.3f, above 3600 %.3f; at c6 %d above 3600 %.3f; smallest block maximum %d'
           % (what, lo, f_lo, f_over, lo + 1, f_hi, min(blocks)))
     blk = block_with(**{'0x%08x' % V_FREQ: 10000, '0x%08x' % V_SPEED: 0, '0x%08x' % V_LEVEL: level})
@@ -1933,7 +1971,7 @@ def meter_noise(what, r_lo, r_hi, lo, level):
     check(len(pubs) >= 4 and not sets, '%s: %d publishes after 3 s, %d sets' % (what, len(pubs), len(sets)))
     for q in pubs:
         no_nan(q, what)
-    check(hist and min(hist) > 1500, '%s: I history maximum at the publishes %r' % (what, sorted(set(hist))[:4]))
+    check(hist and min(hist) > rh_lim, '%s: I history maximum at the publishes %r' % (what, sorted(set(hist))[:4]))
     rig.watch.check(what=what)
     return True
 
@@ -2103,8 +2141,11 @@ def m22a_marginal_open_100k():
     single-acquisition S/N lies on both sides of the class thresholds 12 / 8, so meas_win's rule "three in a row of
     the other class is a part change" cut every window before T_win (3ba15cc: no window, no no-reading set). Input
     checked first on 2000 acquisitions of a second source of the same model at c6 2, c8 3, by the firmware's
-    criteria: p-p at least 900 and at most 3600 (no saturation, no step down), at least 0.1 of them below 1500 (the
-    step-up hold of S1.6 revision 8 in use, as on the meter); S/N (snr_of) at least 12 in at least 0.1 and below 8
+    criteria, the p-p as the ranging gets it at 100 kHz (pp_fw: scaled by 17734 / 2^14 since revision 18b): p-p at
+    least 900 and at most 3600 (no saturation, no step down), at least 0.1 of them below 1500 (the
+    step-up hold of S1.6 revision 8 in use, as on the meter) and every block of 50 consecutive ones with a p-p
+    maximum above RH_LIM (meas.s, 1750 since revision 18: at 100 kHz a history bucket holds at least 50, so
+    the hold stays in use); S/N (snr_of) at least 12 in at least 0.1 and below 8
     in at least 0.1 of them, three in a row at least 12 at least 10 times (the old rule cuts a noise-limited window
     several times per T_win); and never three in a row at least 24 or below 4 (one physical state: no decisive class
     change, S1.3 revision 9). Expected from 3 s to 8 s: codes unchanged (c6 2, c8 3); at least 4 normal windows, no
@@ -2112,15 +2153,17 @@ def m22a_marginal_open_100k():
     p = OpenTone(240.0, 420.0, 60.0, 300.0, 40.0, seed=91)
     p.s = 987654321
     acqs = [p.acq() for _ in range(2000)]
-    pp = [pp_of(c) for c in acqs]
+    pp = [pp_fw(pp_of(c), 100000) for c in acqs]      # as the ranging gets them at 100 kHz (revision 18b scale)
     t = [snr_of(c) for c in acqs]
     hi, lo = sum(1 for x in t if x >= 12) / 2000.0, sum(1 for x in t if x < 8) / 2000.0
     r12 = runs3([x >= 12 for x in t])
     dec = runs3([x >= 24 for x in t]) + runs3([x < 4 for x in t])
     below = sum(1 for x in pp if x < 1500) / 2000.0
-    check(min(pp) >= 900 and max(pp) <= 3600 and below >= 0.1 and hi >= 0.1 and lo >= 0.1 and r12 >= 10 and dec == 0,
-          'm22a input: p-p %d..%d (below 1500 %.3f), S/N >= 12 %.3f, < 8 %.3f, three in a row >= 12 %d, decisive runs %d'
-          % (min(pp), max(pp), below, hi, lo, r12, dec))
+    b50 = min(max(pp[k:k + 50]) for k in range(0, 2000, 50))
+    check(min(pp) >= 900 and max(pp) <= 3600 and below >= 0.1 and hi >= 0.1 and lo >= 0.1 and r12 >= 10 and dec == 0
+          and b50 > meas_equ('RH_LIM'),
+          'm22a input: p-p %d..%d (below 1500 %.3f), S/N >= 12 %.3f, < 8 %.3f, three in a row >= 12 %d, decisive runs %d, '
+          'smallest 50-block maximum %d' % (min(pp), max(pp), below, hi, lo, r12, dec, b50))
     blk = block_with(**{'0x%08x' % V_FREQ: 100000, '0x%08x' % V_SPEED: 0, '0x%08x' % V_LEVEL: 0x3E99999A})
     rig = own_rig(OpenTone(240.0, 420.0, 60.0, 300.0, 40.0, seed=5), block=blk)
     log_codes(rig)
@@ -2132,7 +2175,7 @@ def m22a_marginal_open_100k():
     sets = [q for q in pubs if is_set(q)]
     cuts = [x for x in rig.cls_cuts if x > 3.0]
     dt = rig.probe.acq_interval()
-    NOTES.append('m22a: input p-p %d..%d (below 1500 %.2f), S/N >= 12 %.2f, < 8 %.2f, %d runs of three >= 12 in 2000; '
+    NOTES.append('m22a: input p-p (pp_fw) %d..%d (below 1500 %.2f), S/N >= 12 %.2f, < 8 %.2f, %d runs of three >= 12 in 2000; '
                  'codes %r, %d code changes, %d publishes (%d sets), %d part changes by class after 3 s, median '
                  'acquisition interval %.6f s' % (min(pp), max(pp), below, hi, lo, r12, codes, len(late), len(pubs),
                                                    len(sets), len(cuts), dt))
@@ -2180,8 +2223,8 @@ def m22b_class_cuts_no_reading():
     """No silent endless restart (S1.3 / S1.8 revision 9): a window cut by a part change by class counts as a cut of
     the hunting test like a window cut by an own range step, so windows that never close give the no-reading set.
     AltOpen at 100 kHz, 0.3 V, speed 0: I on (a 900, noise 60) and off (noise 400) every 0.25 s, so every window
-    (T_win 1 s) is cut by a decisive class change. Input checked first (300 acquisitions of each state at c6 2, c8 3):
-    on: S/N at least 24 and p-p 1500..3600 in every one; off: S/N below 4 in at least 0.95, p-p at most 3600 and no
+    (T_win 1 s) is cut by a decisive class change. Input checked first (300 acquisitions of each state at c6 2, c8 3;
+    the p-p as the ranging gets it at 100 kHz, pp_fw, scaled since revision 18b): on: S/N at least 24 and p-p 1500..3600 in every one; off: S/N below 4 in at least 0.95, p-p at most 3600 and no
     saturation in every one. Expected: at least 4 part changes by class after 3 s (the input does cut); from 3 s to
     8 s no normal window, at least 2 no-reading sets, the first by 4.0 s, then one every 2.0..2.5 s (the 2 s of
     0x2000120C)."""
@@ -2191,8 +2234,8 @@ def m22b_class_cuts_no_reading():
     off = [p.acq(False) for _ in range(300)]
     t_on = min(snr_of(c) for c in on)
     f_off = sum(1 for c in off if snr_of(c) < 4) / 300.0
-    pp_on = [pp_of(c) for c in on]
-    pp_off = [pp_of(c) for c in off]
+    pp_on = [pp_fw(pp_of(c), 100000) for c in on]     # as the ranging gets them at 100 kHz (revision 18b scale)
+    pp_off = [pp_fw(pp_of(c), 100000) for c in off]
     check(t_on >= 24 and min(pp_on) >= 1500 and max(pp_on) <= 3600 and f_off >= 0.95 and max(pp_off) <= 3600,
           'm22b input: on S/N >= %.1f, p-p %d..%d; off S/N < 4 in %.3f, p-p max %d' % (t_on, min(pp_on), max(pp_on), f_off,
                                                                                      max(pp_off)))
@@ -2215,6 +2258,1156 @@ def m22b_class_cuts_no_reading():
           'm22b: no-reading sets at %r' % [round(x, 3) for x in sets])
     rig.watch.check(what='m22b')
     return True
+
+
+# ---------------------------------------------------------------- m23 deterministic auto-ranging (revision 18 / 18a)
+#
+# MEASUREMENT_FIX_DESIGN.md revision 18 (the rules: 2 x 2 step up by H <= RH_LIM, 3 the own x 1.25 step from
+# (c8 < 3, c6 3) by H_I <= RH_X, 5 the ADC3 lock-out A3_LOCK, 6 only settled acquisitions ranged) with 18a.6
+# (the cases). Cells are written (c5, c6, c8), the order of the OCAL_LOCK payload. Seeds are made through
+# OCAL_LOCK and its release (USB, PROTOCOL.md 16.3), the path the meter uses. Every case checks its input
+# property by the firmware's criteria (pp_of of the source at the named cells, the limits read from meas.s)
+# before it judges the firmware. AmpSource, 1 kHz, speed 0, range auto, noise_lsb 2 unless a case says
+# otherwise. Origins: a plain start is timed from the rig's arrival in the main loop (own_rig), a seed from
+# the answer of its release.
+
+RELEASE = b'\xff\xff\xff'
+M23_NOISE = 2.0                         # noise_lsb of the m23 sources unless a case says otherwise
+M23A = (945.5, 94.8)                    # m23a's a_v0, a_i0: V p-p 1891 at c5 0; I p-p 1517 at (c6 3, c8 0),
+                                        # 1896 at (c6 0, c8 1) (the 1K at 1 kHz, 0.6 V: r1k_cells.out)
+_LIMS = {}
+
+
+def lims():
+    """The ranging limits of meas.s (PP_LO, PP_HI, A3_HI, RH_LIM, RH_X, RH_N, RH_T, A3_LOCK) and the 100 kHz p-p
+    scale of revision 18b (PP_K, F_8PP), read once."""
+    if not _LIMS:
+        for n in ('PP_LO', 'PP_HI', 'A3_HI', 'RH_LIM', 'RH_X', 'RH_N', 'RH_T', 'A3_LOCK', 'PP_K', 'F_8PP'):
+            _LIMS[n] = meas_equ(n)
+    return _LIMS
+
+
+def pp_fw(pp, f):
+    """The p-p the ranging gets in meas_acq (revision 18b): at a frequency word f of F_8PP (100000) or more
+    (pp x PP_K) >> 14, else pp; a saturated channel's 4095 (pp_of) stays 4095 (the substitution comes after the
+    scaling)."""
+    L = lims()
+    if pp >= 4095 or f < L['F_8PP']:
+        return pp
+    return (pp * L['PP_K']) >> 14
+
+
+class CellPath:
+    """A measurement path stand-in for the input checks: the front end fixed at cell (c5, c6, c8), a
+    generator of unit amplitude at f Hz, the item numbers of one whole acquisition (0..127)."""
+
+    def __init__(self, cell, f=1000.0):
+        self.cell, self.f, self.idx = tuple(cell), f, list(range(128))
+
+    def front_end(self):
+        return self.cell
+
+    def frequency(self):
+        return self.f
+
+    def generator(self, times):
+        return [cmath.exp(2j * math.pi * self.f * t) for t in times]
+
+
+class CellOverride:
+    """A path whose front end reads as `cell` (c5, c6, c8); everything else from the path it wraps."""
+
+    def __init__(self, path, cell):
+        self.path, self.cell, self.idx = path, tuple(cell), path.idx
+
+    def front_end(self):
+        return self.cell
+
+    def frequency(self):
+        return self.path.frequency()
+
+    def generator(self, times):
+        return self.path.generator(times)
+
+
+def acq_codes(src, adc, cell, t0=0.0, f=1000.0):
+    """One acquisition of src at cell from t0: 128 samples over one signal period (k = 1 below 10 kHz, the
+    TIM1 timing of S1.1), clipped to 0..4095 as MeasurePath does."""
+    times = [t0 + i / (128.0 * f) for i in range(128)]
+    v = src.samples(CellPath(cell, f), adc, 0, times)
+    if isinstance(v, int):
+        v = [v] * 128
+    return [max(0, min(4095, int(x))) for x in v]
+
+
+def pps(src, adc, cell, n, t0=0.0, dt=0.0021):
+    """pp_of (the ranging's p-p, 4095 when saturated) of n acquisitions of src at cell, acquisition k from
+    t0 + k dt (dt: about one acquisition interval at 1 kHz)."""
+    return [pp_of(acq_codes(src, adc, cell, t0 + k * dt)) for k in range(n)]
+
+
+def clipped(codes):
+    """ocal_clip's saturation test with the default CLIP (maximum >= 4095 or minimum <= 0)."""
+    return max(codes) >= 4095 or min(codes) <= 0
+
+
+def blockmax(pp, n):
+    """The maxima of the consecutive blocks of n items (a history bucket of n acquisitions)."""
+    return [max(pp[k:k + n]) for k in range(0, len(pp) - n + 1, n)]
+
+
+def median(xs):
+    s = sorted(xs)
+    return s[len(s) // 2]
+
+
+def cell_now(rig):
+    return (rig.rd8(V_C5), rig.rd8(V_C6), rig.rd8(V_C8))
+
+
+def changes_of(rig, t0, t1=float('inf'), addrs=(V_C5, V_C6, V_C8)):
+    """Code changes (log_codes) in (t0, t1]: [(t, [(address, value), ...])], byte changes less than 1 ms
+    after a group's first one taken as one change (an own step writes c6 and c8 in one pass)."""
+    out = []
+    for t, a, v in rig.code_log:
+        if not (t0 < t <= t1) or a not in addrs:
+            continue
+        if out and t - out[-1][0] < 0.001:
+            out[-1][1].append((a, v))
+        else:
+            out.append((t, [(a, v)]))
+    return out
+
+
+def run_to(rig, t):
+    if t > rig.m.now():
+        rig.run(t - rig.m.now())
+
+
+def m23_rig(src, **words):
+    """Our build, USB up (OCAL_LOCK), the code log armed, the buffer capture of the probe off; frequency 1
+    kHz, speed 0, range auto unless words say otherwise."""
+    for k, v in (('freq', 1000), ('speed', 0), ('range', 0)):
+        words.setdefault(k, v)
+    rig = own_rig(src, usb=True, **words)
+    rig.probe.capture = False
+    log_codes(rig)
+    return rig
+
+
+def m23_lock(rig, cell, what):
+    st, _ = rig.ask('OCAL_LOCK', bytes(cell))
+    check(st == 0, '%s: OCAL_LOCK %r status %d' % (what, tuple(cell), st))
+    return rig.m.now()
+
+
+def m23_release(rig, what):
+    st, _ = rig.ask('OCAL_LOCK', RELEASE)
+    check(st == 0, '%s: release status %d' % (what, st))
+    return rig.m.now()
+
+
+def m23_seed(rig, cell, what, hold=1.0, source=None):
+    """A history made by OCAL_LOCK: lock cell (the source swapped to `source` while locked, when given), hold
+    s, the codes checked to be cell, release; returns the release time."""
+    m23_lock(rig, cell, what)
+    if source is not None:
+        rig.meas.source = source
+    rig.run(hold)
+    check(cell_now(rig) == tuple(cell), '%s: codes %r under the lock to %r' % (what, cell_now(rig), tuple(cell)))
+    return m23_release(rig, what)
+
+
+def m23_end(rig, t0, cell, t_in, t_quiet, what):
+    """From t0: the codes are `cell` from t0 + t_in on, no code change in (t0 + t_in, t0 + t_in + t_quiet] (the
+    rig is run to that end). Returns the changes after t0."""
+    run_to(rig, t0 + t_in + t_quiet)
+    ch = changes_of(rig, t0)
+    late = [c for c in ch if c[0] > t0 + t_in]
+    check(not late and cell_now(rig) == tuple(cell),
+          '%s: codes %r at %.2f s (%r expected from %.2f s on), changes after %.2f s %r, all %r'
+          % (what, cell_now(rig), rig.m.now() - t0, tuple(cell), t_in, t_in,
+             [(round(t - t0, 3), c) for t, c in late[:6]], [(round(t - t0, 3), c) for t, c in ch[:12]]))
+    return ch
+
+
+def m23_src(a_v0=M23A[0], a_i0=M23A[1], noise_lsb=M23_NOISE, adc3=2048):
+    return AmpSource(a_v0, a_i0, 0.0, noise_lsb=noise_lsb, adc3=adc3)
+
+
+def m23_input_a(what, src_fn=m23_src):
+    """m23a's input property by the firmware's criteria, 50 acquisitions per cell of a second source: I at
+    (0, 3, 0) in [PP_LO, RH_X] (rule 3 steps from there; 6098963 held it), I at (0, 0, 1) in (RH_LIM, PP_HI]
+    (in band and held there), V at c5 0 in (RH_LIM, PP_HI] and at c5 1 above PP_HI (c5 0 is V's only cell)."""
+    L = lims()
+    p = src_fn()
+    i03, i01 = pps(p, 2, (0, 3, 0), 50), pps(p, 2, (0, 0, 1), 50)
+    v0, v1 = pps(p, 1, (0, 0, 1), 50), pps(p, 1, (1, 0, 1), 50)
+    check(L['PP_LO'] <= min(i03) and max(i03) <= L['RH_X'] and L['RH_LIM'] < min(i01) and max(i01) <= L['PP_HI']
+          and L['RH_LIM'] < min(v0) and max(v0) <= L['PP_HI'] and min(v1) > L['PP_HI'],
+          '%s input: I p-p at (0,3,0) %d..%d, at (0,0,1) %d..%d; V p-p at c5 0 %d..%d, at c5 1 %d..%d'
+          % (what, min(i03), max(i03), min(i01), max(i01), min(v0), max(v0), min(v1), max(v1)))
+    return median(i03), median(i01), median(v0)
+
+
+def last_z(rig, since, cell, what):
+    """(|Z|, N) of the last normal window published after `since` with the codes `cell`."""
+    pubs = [p for p in rig.probe.normal(since) if p['codes'] == tuple(cell)]
+    check(pubs, '%s: no window published in %r after %.2f s' % (what, tuple(cell), since))
+    return u32f(pubs[-1]['Z']), pubs[-1]['n']
+
+
+def z_bound(n, a_v, a_i, lsb=M23_NOISE):
+    """6 SD of the relative difference of two windows' |Z| from uniform noise +- lsb on every sample: one
+    amplitude estimate of 128 samples has the SD sqrt(2 / 128) lsb / sqrt(3), a window of n acquisitions
+    that / sqrt(n); both channels, two windows (sqrt 2). The rounding to codes repeats with the coherent
+    samples in one cell and cancels in the difference."""
+    s = math.sqrt(2.0 / 128) * lsb / math.sqrt(3.0) / math.sqrt(n)
+    return 6.0 * math.sqrt(2.0) * s * math.sqrt(1.0 / a_v ** 2 + 1.0 / a_i ** 2)
+
+
+@case
+def m23a_seeds():
+    """Revision 18a.6 m23a (B2: the cell a function of the signal): m23a's input (m23_input_a), four starts in one
+    rig: the plain start, then the seeds (0,3,0) for 1 s, (0,0,1) and (0,7,0) by OCAL_LOCK and release. Expected
+    after each: codes (0,0,1) from 3 s on, no code change in the next 3 s; the published |Z| of the four (the
+    last window of each in (0,0,1)) equal within z_bound (the design's "equal to float rounding" holds for a
+    noise-free source; with noise_lsb 2 the windows differ by the noise, bounded here at 6 SD). With MEAS_OLD
+    (the firmware/build/own directory of 6098963) the (0,3,0) seed is also run on that build, where it stays at
+    (0,3,0) (the case detects the bug); without it a note says so."""
+    what = 'm23a'
+    m23_input_a(what)
+    end = (0, 0, 1)
+    rig = m23_rig(m23_src())
+    t_up = rig.m.now()
+    m23_end(rig, t_up, end, 3.0, 3.0, what + ' plain start')
+    zs = [last_z(rig, t_up + 3.0, end, what + ' plain start')]
+    for seed in ((0, 3, 0), (0, 0, 1), (0, 7, 0)):
+        w = '%s seed %r' % (what, seed)
+        t_rel = m23_seed(rig, seed, w)
+        m23_end(rig, t_rel, end, 3.0, 3.0, w)
+        zs.append(last_z(rig, t_rel + 3.0, end, w))
+    tol = z_bound(min(n for z, n in zs), M23A[0], M23A[1] * 10.0)
+    spread = (max(z for z, n in zs) - min(z for z, n in zs)) / min(z for z, n in zs)
+    NOTES.append('m23a: |Z| of the four starts %r (N %r), relative spread %.2e, bound %.2e'
+                 % ([round(z, 5) for z, n in zs], [n for z, n in zs], spread, tol))
+    check(spread <= tol, 'm23a: |Z| %r, relative spread %.2e above %.2e' % ([z for z, n in zs], spread, tol))
+    rig.watch.check(what=what)
+    old = os.environ.get('MEAS_OLD')
+    if old:
+        check(os.path.exists(os.path.join(old, 'APP_OWN.bin')) and os.path.exists(os.path.join(old, 'app_own.elf')),
+              'MEAS_OLD %s without APP_OWN.bin / app_own.elf' % old)
+        rig = m23_rig(m23_src(), image=old)
+        run_to(rig, rig.m.now() + 3.0)
+        t_rel = m23_seed(rig, (0, 3, 0), what + ' MEAS_OLD')
+        m23_end(rig, t_rel, (0, 3, 0), 3.0, 3.0, what + ' on the MEAS_OLD build (the (0,3,0) seed must stay)')
+        NOTES.append('m23a: on the MEAS_OLD build the (0,3,0) seed stays (the bug detected)')
+    else:
+        NOTES.append('m23a: MEAS_OLD not given: the run of the (0,3,0) seed on the 6098963 build was not made')
+    return True
+
+
+def boundary(what, specs, words):
+    """Seeds at both cells of a step for each source: specs [(name, src_fn, adc, lo, hi, (end lower seed, end
+    upper seed), input_fn)]; one rig, the source swapped under the lock of each seed; after each release the
+    end cell from 3 s on and no change in the next 3 s (the last 3 s of 6 s)."""
+    rig = None
+    for name, src_fn, adc, lo, hi, ends, input_fn in specs:
+        input_fn('%s %s' % (what, name))
+        if rig is None:
+            rig = m23_rig(src_fn(), **words)
+            run_to(rig, rig.m.now() + 1.0)
+        res = []
+        for seed, end in zip((lo, hi), ends):
+            w = '%s %s seed %r' % (what, name, seed)
+            t_rel = m23_seed(rig, seed, w, source=src_fn())
+            m23_end(rig, t_rel, end, 3.0, 3.0, w)
+            res.append(end)
+        NOTES.append('%s %s: seeds %r / %r end %r / %r' % (what, name, lo, hi, res[0], res[1]))
+    rig.watch.check(what=what)
+
+
+def other_steady(what, src_fn, adc, cell, up):
+    """The other channel steady in one cell: p-p at cell in (RH_LIM, PP_HI] (held, in band), at the next x 2
+    cell `up` above PP_HI (no step up possible)."""
+    L = lims()
+    p = src_fn()
+    a, b = pps(p, adc, cell, 50), pps(p, adc, up, 50)
+    check(L['RH_LIM'] < min(a) and max(a) <= L['PP_HI'] and min(b) > L['PP_HI'],
+          '%s input: the other channel (ADC%d) p-p %d..%d at %r, %d..%d at %r' % (what, adc, min(a), max(a), cell,
+                                                                               min(b), max(b), up))
+
+
+def edge_input(what, src_fn, adc, lo, hi, lim, kind):
+    """The input of a boundary source by the firmware's criteria, 400 acquisitions per cell. kind 'up': every
+    lower-cell p-p at most lim (the step up is certain) and the upper cell in (RH_LIM, PP_HI]; 'in': the
+    smallest lower-cell maximum of RH_N-blocks above lim (held), the upper cell in (RH_LIM, PP_HI] (held, in
+    band); 'down': lower as 'in', the upper cell above PP_HI on at least 3 consecutive acquisitions (the
+    step down by rule 1)."""
+    L = lims()
+    p = src_fn()
+    a, b = pps(p, adc, lo, 400), pps(p, adc, hi, 400)
+    bm = min(blockmax(a, L['RH_N']))
+    ok_lo = max(a) <= lim if kind == 'up' else bm > lim
+    ok_hi = (L['RH_LIM'] < min(b) and max(b) <= L['PP_HI']) if kind in ('up', 'in') else \
+        runs3([x > L['PP_HI'] for x in b]) >= 1
+    check(L['PP_LO'] <= min(a) and ok_lo and ok_hi,
+          '%s input (%s): lower %r p-p %d..%d (median %d, smallest %d-block maximum %d, limit %d), upper %r p-p '
+          '%d..%d' % (what, kind, lo, min(a), max(a), median(a), L['RH_N'], bm, lim, hi, min(b), max(b)))
+    return a, b
+
+
+@case
+def m23b_x2_boundary():
+    """Revision 18a.6 m23b, the x 2 step (rule 2, RH_LIM): lower-cell p-p 1700 (steps up, lands 3400, stays), 1780
+    (inside the band (RH_LIM, 1800]: stays where seeded), 1820 (from the upper seed, 3640, steps down; from the
+    lower seed stays). Channels: V (c5 2 / 3; I steady at (c6 1, c8 1), p-p 2400), I in range auto at c8 3
+    (c6 2 / 3; V steady at c5 2, p-p 2400), I under forced range 2 (c8 1, c6 3 / 4: the x 2 step of rule 2,
+    rule 3 not taken). Input (edge_input, other_steady): lower 1700 every p-p at most RH_LIM, 1780 / 1820 the
+    smallest RH_N-block maximum above RH_LIM; upper 3400 / 3560 in (RH_LIM, PP_HI], 3640 above PP_HI three in a
+    row. Expected end cells (lower seed, upper seed): 1700 (upper, upper), 1780 (lower, upper), 1820 (lower,
+    lower), each from 3 s after the release, no change in the last 3 s of 6 s."""
+    L = lims()
+    kinds = ((1700, 'up'), (1780, 'in'), (1820, 'down'))
+
+    def ends(kind, lo, hi):
+        return {'up': (hi, hi), 'in': (lo, hi), 'down': (lo, lo)}[kind]
+    for chan, mk, adc, lo, hi, other, words in (
+            ('V', lambda pp_t: m23_src(pp_t / 8.0, 60.0), 1, (2, 1, 1), (3, 1, 1), (2, (0, 1, 1), (0, 2, 1)), {}),
+            ('I auto c8 3', lambda pp_t: m23_src(300.0, pp_t / 8000.0), 2, (2, 2, 3), (2, 3, 3), (1, (2, 0, 0), (3, 0, 0)), {}),
+            ('I range 2', lambda pp_t: m23_src(300.0, pp_t / 160.0), 2, (2, 3, 1), (2, 4, 1), (1, (2, 0, 0), (3, 0, 0)),
+             {'range': 2})):
+        specs = []
+        for pp_t, kind in kinds:
+            def inp(w, mk=mk, pp_t=pp_t, kind=kind, adc=adc, lo=lo, hi=hi, other=other):
+                edge_input(w, lambda: mk(pp_t), adc, lo, hi, L['RH_LIM'], kind)
+                other_steady(w, lambda: mk(pp_t), other[0], other[1], other[2])
+            specs.append(('%s %d' % (chan, pp_t), (lambda mk=mk, pp_t=pp_t: mk(pp_t)), adc, lo, hi, ends(kind, lo, hi), inp))
+        boundary('m23b ' + chan, specs, words)
+    return True
+
+
+@case
+def m23c_x125_boundary():
+    """Revision 18a.6 m23c, the x 1.25 step (rule 3, RH_X) between (c5 2, c6 3, c8 0) and (2, 0, 1), V steady at c5
+    2 (p-p 2400): (0,3)-cell p-p 2700 (to (1,0) at 3375), 2840 (inside the band (RH_X, 2880]: stays where seeded),
+    2900 (from (1,0) at 3625 down through (0,0) and the x 2 walk (362, 725, 1450, each at most RH_LIM) to (0,3),
+    stays; from the lower seed stays). Input (edge_input with RH_X; for 2900 every upper p-p above PP_HI, 400
+    acquisitions, and the walk cells at most RH_LIM). Then forced range 1 (c8 0): I p-p 1600 at c6 3 (every p-p at
+    most RH_LIM), 3200 at c6 4 (in (RH_LIM, PP_HI]): seeded at (2,3,0), the x 2 step of rule 2 to (2,4,0), no c8
+    change after the release (rule 3 not taken)."""
+    L = lims()
+    lo, hi = (2, 3, 0), (2, 0, 1)
+
+    def mk(pp_t):
+        return m23_src(300.0, pp_t / 16.0)
+    specs = []
+    for pp_t, kind, end in ((2700, 'up', (hi, hi)), (2840, 'in', (lo, hi)), (2900, 'down', (lo, lo))):
+        def inp(w, pp_t=pp_t, kind=kind):
+            a, b = edge_input(w, lambda: mk(pp_t), 2, lo, hi, L['RH_X'], kind)
+            other_steady(w, lambda: mk(pp_t), 1, (2, 0, 0), (3, 0, 0))
+            if kind == 'down':
+                walk = [max(pps(mk(pp_t), 2, (2, c6, 0), 50)) for c6 in (0, 1, 2)]
+                check(min(b) > L['PP_HI'] and max(walk) <= L['RH_LIM'],
+                      '%s input: upper p-p %d..%d (every one above %d), walk cells (0..2, c8 0) maxima %r'
+                      % (w, min(b), max(b), L['PP_HI'], walk))
+        specs.append(('I %d' % pp_t, (lambda pp_t=pp_t: mk(pp_t)), 2, lo, hi, end, inp))
+    boundary('m23c', specs, {})
+    # forced range 1: c8 0, c6 3 -> 4 is the x 2 step of rule 2
+    what = 'm23c range 1'
+    p = m23_src(300.0, 100.0)
+    a, b = pps(p, 2, (2, 3, 0), 400), pps(p, 2, (2, 4, 0), 400)
+    check(L['PP_LO'] <= min(a) and max(a) <= L['RH_LIM'] and L['RH_LIM'] < min(b) and max(b) <= L['PP_HI'],
+          '%s input: p-p at c6 3 %d..%d, at c6 4 %d..%d' % (what, min(a), max(a), min(b), max(b)))
+    other_steady(what, lambda: m23_src(300.0, 100.0), 1, (2, 0, 0), (3, 0, 0))
+    rig = m23_rig(m23_src(300.0, 100.0), range=1)
+    run_to(rig, rig.m.now() + 1.0)
+    t_rel = m23_seed(rig, (2, 3, 0), what)
+    m23_end(rig, t_rel, (2, 4, 0), 3.0, 3.0, what)
+    c8 = changes_of(rig, t_rel, addrs=(V_C8,))
+    check(not c8, '%s: c8 changed after the release %r' % (what, c8))
+    rig.watch.check(what=what)
+    return True
+
+
+EDGES = (('x2 1745', 1745, (2, 2, 3), (2, 3, 3), 8000.0), ('x2 1805', 1805, (2, 2, 3), (2, 3, 3), 8000.0),
+         ('x1.25 2795', 2795, (2, 3, 0), (2, 0, 1), 16.0), ('x1.25 2885', 2885, (2, 3, 0), (2, 0, 1), 16.0))
+# (name, lower-cell p-p, lower cell, upper cell, I p-p per unit a_i0 at the lower cell: 2 x 2^c6 x R[c8] / 100)
+
+
+def no_oscillation(what, src_fn):
+    """A plain start on the source; expected: at most one code change after 1.5 s in 10 s, none after 3 s."""
+    rig = m23_rig(src_fn())
+    t_up = rig.m.now()
+    run_to(rig, t_up + 10.0)
+    after15, after3 = changes_of(rig, t_up + 1.5), changes_of(rig, t_up + 3.0)
+    NOTES.append('%s: codes %r, %d changes after 1.5 s, %d after 3 s' % (what, cell_now(rig), len(after15), len(after3)))
+    check(len(after15) <= 1 and not after3, '%s: changes after 1.5 s %r'
+          % (what, [(round(t - t_up, 3), c) for t, c in after15[:8]]))
+    rig.watch.check(what=what)
+
+
+@case
+def m23d_no_oscillation():
+    """Revision 18a.6 m23d: sources at the band edges, lower-cell p-p 1745 / 1805 for the x 2 step (I at c8 3, c6 2 /
+    3) and 2795 / 2885 for the x 1.25 step ((c6 3, c8 0) / (c6 0, c8 1)), V steady at c5 2. noise_lsb is chosen
+    here: the smallest of 10, 20, .. 300 whose 400 lower-cell p-p span a range of at least 71 (the meter's
+    worst, 18.3), then a_i0 set so that their median is the stated p-p (within 2 counts); both checked as input,
+    with V steady (other_steady). Expected from a plain start: at most one code change after 1.5 s in 10 s,
+    none after 3 s."""
+    for name, pp_t, lo, hi, g in EDGES:
+        what = 'm23d ' + name
+        n = None
+        for cand in range(10, 301, 10):
+            r = pps(m23_src(300.0, pp_t / g, noise_lsb=float(cand)), 2, lo, 400)
+            if max(r) - min(r) >= 71:
+                n = float(cand)
+                break
+        check(n is not None, '%s input: no noise_lsb up to 300 gives a p-p range of 71' % what)
+        a = pp_t / g
+        for _ in range(3):
+            a -= (median(pps(m23_src(300.0, a, noise_lsb=n), 2, lo, 400)) - pp_t) / g
+        r = pps(m23_src(300.0, a, noise_lsb=n), 2, lo, 400)
+        check(abs(median(r) - pp_t) <= 2 and max(r) - min(r) >= 71, '%s input: noise_lsb %g, a_i0 %.4f: median %d, range %d'
+              % (what, n, a, median(r), max(r) - min(r)))
+        other_steady(what, lambda a=a, n=n: m23_src(300.0, a, noise_lsb=n), 1, (2, 0, 0), (3, 0, 0))
+        NOTES.append('%s input: noise_lsb %g, a_i0 %.5f, lower p-p median %d, range %d' % (what, n, a, median(r),
+                                                                                      max(r) - min(r)))
+        no_oscillation(what, lambda a=a, n=n: m23_src(300.0, a, noise_lsb=n))
+    return True
+
+
+def adc3_pp(src, cell, t0=0.0):
+    """The ADC3 p-p (fn_08007f84's 0x200011DE: maximum - minimum) of one acquisition of src at cell."""
+    c = acq_codes(src, 3, cell, t0)
+    return max(c) - min(c)
+
+
+class Adc3Sine:
+    """An ADC3 signal (DutSource adc3 callable): 2048 + a sin(2 pi 1000 t), a = hi (p-p about 2 hi) while
+    on(path, t) is true, else lo."""
+
+    def __init__(self, hi=200.0, lo=50.0, on=lambda path, t: True):
+        self.hi, self.lo, self.on = hi, lo, on
+
+    def __call__(self, path, times):
+        return [int(round(2048 + (self.hi if self.on(path, t) else self.lo) * math.sin(2 * math.pi * 1000.0 * t)))
+                for t in times]
+
+
+class Until:
+    """A switch for a time-limited input: true for t < t_end (t_end set once the rig is up; inf before)."""
+
+    def __init__(self):
+        self.t_end = float('inf')
+
+    def __call__(self, path, t):
+        return t < self.t_end
+
+
+@case
+def m23e_adc3():
+    """Revision 18a.6 m23e, ADC3 against rule 3 (rule 5, A3_HI, A3_LOCK).
+    (1) ADC3 p-p 400 at every cell, I p-p 400 at (0,3,0) (far below PP_LO): seeded at (0,3,0), it stays there,
+    no code change after 1.5 s of 4.5 s (18a S-1: the hold has no floor at c8 0). Input: I p-p below PP_LO, the
+    ADC3 p-p above A3_HI at all 32 cells (c5 0).
+    (2) ADC3 p-p 400 only while c8 = 1 (100 elsewhere), m23a's input (a stress input: on the meter ADC3 did not
+    change with c8): seeded at (0,3,0); from 1 s after the release, in each of four consecutive 2 s, at most 2
+    c8 changes, and at least 3 normal windows in those 8 s. Input: m23_input_a, ADC3 above A3_HI at c8 1 and at
+    most A3_HI at c8 0, 2, 3.
+    (3) ADC3 p-p 400 for the first 0.3 s after the start only (100 after), m23a's input: end (0,0,1) within 3 s
+    of the start (A3_LOCK and the walk), no change in the next 3 s. Input: ADC3 above A3_HI before 0.3 s, at
+    most A3_HI after, at (0,3,0) and (0,0,1)."""
+    L = lims()
+    # (1)
+    what = 'm23e(1)'
+    a3 = Adc3Sine()
+    p = m23_src(M23A[0], 25.0, adc3=a3)
+    i03 = pps(p, 2, (0, 3, 0), 50)
+    a3pp = [adc3_pp(p, (0, c6, c8)) for c6 in range(8) for c8 in range(4)]
+    check(max(i03) < L['PP_LO'] and min(a3pp) > L['A3_HI'], '%s input: I p-p at (0,3,0) %d..%d, ADC3 p-p %d..%d'
+          % (what, min(i03), max(i03), min(a3pp), max(a3pp)))
+    rig = m23_rig(m23_src(M23A[0], 25.0, adc3=Adc3Sine()))
+    run_to(rig, rig.m.now() + 1.0)
+    t_rel = m23_seed(rig, (0, 3, 0), what)
+    m23_end(rig, t_rel, (0, 3, 0), 1.5, 3.0, what)
+    rig.watch.check(what=what)
+    # (2)
+    what = 'm23e(2)'
+    on_c8 = lambda path, t: path.front_end()[2] == 1
+    m23_input_a(what, lambda: m23_src(adc3=Adc3Sine(on=on_c8)))
+    p = m23_src(adc3=Adc3Sine(on=on_c8))
+    by_c8 = [adc3_pp(p, (0, 0, c8)) for c8 in range(4)]
+    check(by_c8[1] > L['A3_HI'] and max(by_c8[0], by_c8[2], by_c8[3]) <= L['A3_HI'],
+          '%s input: ADC3 p-p by c8 %r' % (what, by_c8))
+    rig = m23_rig(m23_src(adc3=Adc3Sine(on=on_c8)))
+    run_to(rig, rig.m.now() + 1.0)
+    t_rel = m23_seed(rig, (0, 3, 0), what)
+    run_to(rig, t_rel + 9.0)
+    per = [len([x for x in rig.code_log if x[1] == V_C8 and t_rel + 1 + 2 * k < x[0] <= t_rel + 3 + 2 * k])
+           for k in range(4)]
+    wins = [q for q in rig.probe.normal(t_rel + 1.0) if q['t'] <= t_rel + 9.0 and not is_set(q)]
+    NOTES.append('%s: c8 changes per 2 s %r, %d normal windows in 8 s' % (what, per, len(wins)))
+    check(max(per) <= 2 and len(wins) >= 3, '%s: c8 changes per 2 s %r, %d normal windows' % (what, per, len(wins)))
+    rig.watch.check(what=what)
+    # (3)
+    what = 'm23e(3)'
+    sw = Until()
+    sw.t_end = 0.3
+    m23_input_a(what)
+    p = m23_src(adc3=Adc3Sine(on=sw))
+    before = [adc3_pp(p, c, 0.29) for c in ((0, 3, 0), (0, 0, 1))]
+    after = [adc3_pp(p, c, 0.3) for c in ((0, 3, 0), (0, 0, 1))]
+    check(min(before) > L['A3_HI'] and max(after) <= L['A3_HI'], '%s input: ADC3 p-p before 0.3 s %r, after %r'
+          % (what, before, after))
+    sw = Until()
+    rig = m23_rig(m23_src(adc3=Adc3Sine(on=sw)))
+    t_up = rig.m.now()
+    sw.t_end = t_up + 0.3
+    m23_end(rig, t_up, (0, 0, 1), 3.0, 3.0, what)
+    rig.watch.check(what=what)
+    return True
+
+
+class StaleAmp(AmpSource):
+    """m23a's source whose I follows the cell of the acquisitions before a c8 change for `stale` s after it: an
+    acquisition starting (its item 0) less than `stale` after the change (t_c8, set by stale_hook) gets the
+    I codes of the cell `prev` (c6, c8) seen before; a stress input (18a S-3), not a meter fact."""
+
+    def __init__(self, a_v0, a_i0, stale=0.005, adc3=2048, noise_lsb=M23_NOISE):
+        super().__init__(a_v0, a_i0, 0.0, noise_lsb=noise_lsb, adc3=adc3)
+        self.stale, self.t_c8, self.prev, self.seen, self.t_acq, self.used = stale, None, None, None, None, 0
+
+    def samples(self, path, adc, channel, times):
+        if adc != 2:
+            return super().samples(path, adc, channel, times)
+        if path.idx is not None and 0 in path.idx:
+            self.t_acq = times[path.idx.index(0)]
+            new = True
+        else:
+            new = False
+        c5, c6, c8 = path.front_end()
+        if self.t_c8 is not None and self.prev is not None and self.t_acq is not None \
+                and self.t_c8 <= self.t_acq < self.t_c8 + self.stale:
+            self.used += new
+            return super().samples(CellOverride(path, (c5,) + tuple(self.prev)), adc, channel, times)
+        self.seen = (c6, c8)
+        return super().samples(path, adc, channel, times)
+
+
+def stale_hook(rig, src):
+    """The c8 changes for StaleAmp: at each change of the byte 0x200011C8 the time and the cell seen before."""
+    last = [rig.rd8(V_C8)]
+
+    def hook(uc, acc, addr, size, value, user):
+        v = value & 0xFF
+        if v != last[0]:
+            src.prev, src.t_c8, last[0] = src.seen, rig.m.now(), v
+    rig.m.uc.hook_add(UC_HOOK_MEM_WRITE, hook, begin=V_C8, end=V_C8)
+
+
+@case
+def m23f_settle():
+    """Revision 18a.6 m23f (rule 6, 18a S-3): m23a's source whose I p-p stays at the previous cell's value for 5 ms
+    after a c8 change only (StaleAmp, a stress input), with m23e(3)'s ADC3 interval (p-p 400 for the first 0.3 s)
+    so that c8 changes occur. Input checked on the source model first: after a c8 change from (c6 3, c8 0) to
+    (0, 1) the acquisitions starting 0, 2, 4 ms after it give the pp_of of (0,3,0), those at 5, 6, 20 ms the
+    pp_of of (0,0,1) (noise-free copies; whole ms, so every acquisition starts at the phase of the reference);
+    m23_input_a. Expected: no code change follows an acquisition (the last
+    meas_acq entry before the change) whose t_arm (MO_TARM) lies before MO_TSET while MO_SETL is set; at least
+    one c8 change and one stale acquisition in the run; end (0,0,1) from 3 s on, no change in the next 3 s."""
+    what = 'm23f'
+    m23_input_a(what)
+    s = StaleAmp(M23A[0], M23A[1], noise_lsb=0.0)
+    ref = m23_src(noise_lsb=0.0)
+    s.seen = (3, 0)
+    s.prev, s.t_c8 = (3, 0), 0.0
+    old, new = pp_of(acq_codes(ref, 2, (0, 3, 0))), pp_of(acq_codes(ref, 2, (0, 0, 1)))
+    got_old = [pp_of(acq_codes(s, 2, (0, 0, 1), t)) for t in (0.0, 0.002, 0.004)]
+    got_new = [pp_of(acq_codes(s, 2, (0, 0, 1), t)) for t in (0.005, 0.006, 0.020)]
+    check(old != new and got_old == [old] * 3 and got_new == [new] * 3,
+          '%s input: stale %r (want %d), later %r (want %d)' % (what, got_old, old, got_new, new))
+    sw = Until()
+    src = StaleAmp(M23A[0], M23A[1], adc3=Adc3Sine(on=sw))
+    rig = m23_rig(src)
+    stale_hook(rig, src)
+    acqs = []
+    a = rig.s['meas_acq'] & ~1
+    rig.m.uc.hook_add(UC_HOOK_CODE, lambda uc, ad, sz, u: acqs.append(
+        (rig.m.now(), mo(rig, 'TARM'), mo(rig, 'SETL'), mo(rig, 'TSET'))), begin=a, end=a)
+    t_up = rig.m.now()
+    sw.t_end = t_up + 0.3
+    m23_end(rig, t_up, (0, 0, 1), 3.0, 3.0, what)
+    bad = []
+    ch = changes_of(rig, t_up)
+    for t, c in ch:
+        prior = [x for x in acqs if x[0] <= t]
+        check(prior, '%s: no meas_acq entry before the change at %.4f s' % (what, t - t_up))
+        tt, tarm, setl, tset = prior[-1]
+        if setl and ((tarm - tset) & 0xFFFFFFFF) >= 0x80000000:
+            bad.append((round(t - t_up, 4), c, tarm, tset))
+    n8 = len(changes_of(rig, t_up, addrs=(V_C8,)))
+    NOTES.append('%s: %d code changes (%d of c8), %d stale acquisitions, unsettled ranged %r'
+                 % (what, len(ch), n8, src.used, bad[:4]))
+    check(n8 >= 1 and src.used >= 1, '%s: %d c8 changes, %d stale acquisitions (the input was not exercised)'
+          % (what, n8, src.used))
+    check(not bad, '%s: code changes after unsettled acquisitions %r' % (what, bad[:6]))
+    rig.watch.check(what=what)
+    return True
+
+
+@case
+def m23g_lock():
+    """Revision 18a.6 m23g: m23a's input; after a plain start (3 s) a lock to (0,3,0) for 3 s: no code change while
+    locked after the lock's own change (none later than 50 ms after the request), the codes (0,3,0), at least 2
+    normal windows in (0,3,0); after the release (0,0,1) from 3 s on, no change in the next 1 s."""
+    what = 'm23g'
+    m23_input_a(what)
+    rig = m23_rig(m23_src())
+    run_to(rig, rig.m.now() + 3.0)
+    t_l = m23_lock(rig, (0, 3, 0), what)
+    rig.run(3.0)
+    t_rel = m23_release(rig, what)
+    late = changes_of(rig, t_l + 0.05, t_rel)
+    wins = [q for q in rig.probe.normal(t_l) if q['t'] <= t_rel and q['codes'] == (0, 3, 0)]
+    check(not late and len(changes_of(rig, t_l, t_rel)) <= 1 and len(wins) >= 2,
+          '%s: changes while locked %r, %d windows in (0,3,0)' % (what, late[:6], len(wins)))
+    m23_end(rig, t_rel, (0, 0, 1), 3.0, 1.0, what + ' after the release')
+    rig.watch.check(what=what)
+    return True
+
+
+@case
+def m23h_60hz_open():
+    """Revision 18a.6 m23h (18a S-5, a check, no longer the RH_N decision): open terminals at 60 Hz, the m20 0.1 V
+    model (MeterNoise r 200..400 counts at c6 2, c8 3; level 0.1 V, speed 0, range auto), where a history bucket
+    closes on its RH_N count (fewer than RH_N acquisitions in RH_T). Input (400 acquisitions of a second source of
+    the model at c6 2, c8 3): the smallest maximum of RH_N-blocks above RH_LIM (the S-5 criterion). Expected: no
+    more c6 changes from 3 s to 13 s than the 6098963 build (MEAS_OLD: its firmware/build/own directory, required)
+    on the same input."""
+    what = 'm23h'
+    L = lims()
+    old = os.environ.get('MEAS_OLD')
+    check(old and os.path.exists(os.path.join(old, 'APP_OWN.bin')) and os.path.exists(os.path.join(old, 'app_own.elf')),
+          '%s: MEAS_OLD (the firmware/build/own directory of 6098963) not given or without APP_OWN.bin / app_own.elf'
+          % what)
+    p = MeterNoise(200.0, 400.0, seed=77)
+    p.s = 987654321
+    lo = [pp_of(p.acq(2, 3)) for _ in range(400)]
+    bm = min(blockmax(lo, L['RH_N']))
+    check(bm > L['RH_LIM'], '%s input: smallest %d-block maximum at c6 2 %d (limit %d)' % (what, L['RH_N'], bm,
+                                                                                         L['RH_LIM']))
+    # A saved 60 Hz loads as 100 Hz (save.s load_fix, S2.12 D60-a), so the block starts at 100 Hz and the rig
+    # switches to 60 Hz at run time: one write of V_FREQ at the main loop (0x080281D8, as m06 places its
+    # frequency write), which meas_watch takes as a frequency change.
+    blk = block_with(**{'0x%08x' % V_FREQ: 100, '0x%08x' % V_SPEED: 0, '0x%08x' % V_LEVEL: 0x3DCCCCCD,
+                        '0x%08x' % V_RANGE: 0})
+    n = {}
+    for name, image in (('own', None), ('6098963', old)):
+        rig = own_rig(MeterNoise(200.0, 400.0), block=blk, image=image)
+        log_codes(rig)
+        sw = dict(done=None)
+
+        def to_60(uc, a, size, u, rig=rig, sw=sw):
+            if sw['done'] is None:
+                rig.wr(V_FREQ, 60)
+                sw['done'] = rig.m.now()
+        rig.m.uc.hook_add(UC_HOOK_CODE, to_60, begin=0x080281D8, end=0x080281D8)
+        wait_until(rig, lambda: sw['done'] is not None, 1.0, '%s %s: the 60 Hz write' % (what, name))
+        t_up = rig.m.now()
+        run_to(rig, t_up + 13.0)
+        n[name] = len([x for x in rig.code_log if x[1] == V_C6 and t_up + 3.0 < x[0] <= t_up + 13.0])
+        dt = rig.probe.acq_interval()
+        check(rig.rd(V_FREQ) == 60 and dt > 0 and L['RH_T'] / 1000.0 / dt < L['RH_N'],
+              '%s %s: frequency %d, %.1f acquisitions per RH_T (the bucket must close on RH_N)'
+              % (what, name, rig.rd(V_FREQ), L['RH_T'] / 1000.0 / dt if dt else 0.0))
+        rig.watch.check(what='%s %s' % (what, name))
+    NOTES.append('%s: c6 changes from 3 s to 13 s: own %d, 6098963 %d (input: smallest %d-block maximum %d)'
+                 % (what, n['own'], n['6098963'], L['RH_N'], bm))
+    check(n['own'] <= n['6098963'], '%s: c6 changes own %d, 6098963 %d' % (what, n['own'], n['6098963']))
+    return True
+
+
+@case
+def m23i_v_below_band_at_c5_7():
+    """Revision 18a.6 m23i (18a B-1): V below the band at c5 7 (a_v0 5: p-p 1280), I p-p 2470 at (c6 3, c8 0) and
+    3088 at (c6 0, c8 1). Input: V p-p at c5 7 below PP_LO; I at (7,3,0) in [PP_LO, RH_X], at (7,0,1) in (RH_LIM,
+    PP_HI]. Seeded at (7,3,0) and at (7,0,1) by lock and release: end (7,0,1) from 3 s on, no change in the next 3
+    s (revision 18's listing held the (7,3,0) seed: rule 3 waited for a c5 step that fn_0800b20c never makes at
+    c5 7)."""
+    what = 'm23i'
+    L = lims()
+    mk = lambda: m23_src(5.0, 154.375)
+    p = mk()
+    v7, i3, i1 = pps(p, 1, (7, 3, 0), 50), pps(p, 2, (7, 3, 0), 50), pps(p, 2, (7, 0, 1), 50)
+    check(max(v7) < L['PP_LO'] and L['PP_LO'] <= min(i3) and max(i3) <= L['RH_X'] and L['RH_LIM'] < min(i1)
+          and max(i1) <= L['PP_HI'], '%s input: V p-p at c5 7 %d..%d, I at (7,3,0) %d..%d, at (7,0,1) %d..%d'
+          % (what, min(v7), max(v7), min(i3), max(i3), min(i1), max(i1)))
+    rig = m23_rig(mk())
+    run_to(rig, rig.m.now() + 1.0)
+    for seed in ((7, 3, 0), (7, 0, 1)):
+        w = '%s seed %r' % (what, seed)
+        t_rel = m23_seed(rig, seed, w)
+        m23_end(rig, t_rel, (7, 0, 1), 3.0, 3.0, w)
+    rig.watch.check(what=what)
+    return True
+
+
+class JitterAmp(AmpSource):
+    """AmpSource whose I amplitude is a_i0 (1 + j) in each acquisition, j Gaussian with the SD sd_rel drawn anew
+    at the acquisition's item 0 of ADC2 (path.idx) from random.Random(seed): amplitude jitter, so the p-p spread
+    scales with the gain (signal-referred, 18a S-2)."""
+
+    def __init__(self, a_v0, a_i0, sd_rel, seed, noise_lsb=M23_NOISE):
+        import random
+        super().__init__(a_v0, self.amp, 0.0, noise_lsb=noise_lsb)
+        self.base, self.sd_rel, self.rnd, self.j = a_i0, sd_rel, random.Random(seed), 0.0
+
+    def amp(self, t):
+        return self.base * (1.0 + self.j)
+
+    def samples(self, path, adc, channel, times):
+        if adc == 2 and path.idx is not None and 0 in path.idx:
+            self.j = self.rnd.gauss(0.0, self.sd_rel)
+        return super().samples(path, adc, channel, times)
+
+
+@case
+def m23j_amplitude_jitter():
+    """Revision 18a.6 m23j (18a S-2): m23d's edge sources (EDGES, V steady at c5 2) with noise_lsb 2 and amplitude
+    jitter (JitterAmp) of SD 20 counts of the lower-cell p-p (relative 20 / p-p), a_i0 set so that the median
+    lower-cell p-p is the stated one (three corrections on seed 3, as m23d). Input (400 lower-cell pp_of of a
+    second source, seed 3): SD at least 18.2 (the meter's largest within-group SD) and range at least 71 (its
+    widest), median within 4 counts of the stated p-p. Expected as m23d."""
+    for k, (name, pp_t, lo, hi, g) in enumerate(EDGES):
+        what = 'm23j ' + name
+        a = pp_t / g
+        for _ in range(3):
+            a -= (median(pps(JitterAmp(300.0, a, 20.0 / pp_t, 3), 2, lo, 400)) - pp_t) / g
+        mk = lambda seed, a=a, pp_t=pp_t: JitterAmp(300.0, a, 20.0 / pp_t, seed)
+        r = pps(mk(3), 2, lo, 400)
+        mu = sum(r) / 400.0
+        sd = math.sqrt(sum((x - mu) ** 2 for x in r) / 399.0)
+        check(sd >= 18.2 and max(r) - min(r) >= 71 and abs(median(r) - pp_t) <= 4,
+              '%s input: SD %.1f, range %d, median %d' % (what, sd, max(r) - min(r), median(r)))
+        other_steady(what, lambda: mk(4), 1, (2, 0, 0), (3, 0, 0))
+        NOTES.append('%s input: lower p-p SD %.1f, range %d, median %d' % (what, sd, max(r) - min(r), median(r)))
+        no_oscillation(what, lambda mk=mk, k=k: mk(11 + k))
+    return True
+
+
+class SatStart(AmpSource):
+    """AmpSource with a DC offset on ADC2 (offset counts) for t < t_end: every I code clipped at 4095 at every
+    cell (a saturating transient after a start, 18a S-4 (ii): a history case, not a meter fact)."""
+
+    def __init__(self, a_v0, a_i0, offset=3000.0, noise_lsb=M23_NOISE):
+        super().__init__(a_v0, a_i0, 0.0, noise_lsb=noise_lsb)
+        self.offset, self.t_end = offset, float('inf')
+
+    def samples(self, path, adc, channel, times):
+        v = super().samples(path, adc, channel, times)
+        if adc != 2:
+            return v
+        if isinstance(v, int):
+            v = [v] * len(times)
+        return [x + (self.offset if t < self.t_end else 0.0) for x, t in zip(v, times)]
+
+
+@case
+def m23k_saturating_start():
+    """Revision 18a.6 m23k (18a S-4): m23a's source with a DC offset that saturates ADC2 at every cell for the first
+    0.5 s after the start (SatStart). Input: ocal_clip's test (default CLIP) true at (0,0,0) and (0,7,0) before
+    0.5 s; after it false at (0,0,0) and at the end cell (0,0,1) (at (0,7,0) m23a's signal itself saturates), and
+    m23_input_a. Expected: end (0,0,1) from 3.5 s after the start, no change in the next 3 s."""
+    what = 'm23k'
+    m23_input_a(what)
+    p = SatStart(M23A[0], M23A[1])
+    p.t_end = 0.5
+    before = [clipped(acq_codes(p, 2, c, 0.49)) for c in ((0, 0, 0), (0, 7, 0))]
+    after = [clipped(acq_codes(p, 2, c, 0.5)) for c in ((0, 0, 0), (0, 0, 1))]
+    check(all(before) and not any(after), '%s input: clipped before 0.5 s %r, after %r' % (what, before, after))
+    src = SatStart(M23A[0], M23A[1])
+    rig = m23_rig(src)
+    t_up = rig.m.now()
+    src.t_end = t_up + 0.5
+    m23_end(rig, t_up, (0, 0, 1), 3.5, 3.0, what)
+    rig.watch.check(what=what)
+    return True
+
+
+# ---------------------------------------------------------------- m23l / m23m: 100 kHz p-p scale (revision 18b)
+#
+# MEASUREMENT_FIX_DESIGN.md revision 18b (bug B5): at 100 kHz the 128 samples hold 8 per period, so the sampled p-p
+# of a sine is 2A cos d (d the sample grid's offset from the crest, 0 .. 22.5 deg); meas_acq scales both p-p values
+# by PP_K / 2^14 there. PhaseAmp sets d per acquisition. Cells (c5, c6, c8) as in m23; LOWER / UPPER the x 2 pair
+# of the 1K at 100 kHz.
+
+F100K = 100000
+D_MAX = 22.5                            # pi / 8 in degrees: the largest offset at 8 samples per period
+B5_1K = (906.6, 91.35, -1.2)            # the 1K's counts at 100 kHz (18b.5): a_v0, a_i0 (A_I 913.5 at c6 0, c8 1),
+                                        # theta deg
+LOWER, UPPER = (0, 0, 1), (1, 1, 1)
+PP_ADDR = {1: (0x200011CE, 0x200011CA, 0x200011CC), 2: (0x200011D6, 0x200011D2, 0x200011D4)}
+                                        # (p-p, maximum, minimum) halfwords of fn_08007fd4 (ADC1) / fn_08007f38 (ADC2)
+
+
+class RotPath:
+    """A path whose generator is the wrapped path's times the unit phasor rot; everything else passed through."""
+
+    def __init__(self, path, rot):
+        self.path, self.rot, self.idx = path, rot, path.idx
+
+    def front_end(self):
+        return self.path.front_end()
+
+    def frequency(self):
+        return self.path.frequency()
+
+    def generator(self, times):
+        return [x * self.rot for x in self.path.generator(times)]
+
+
+class PhaseAmp(AmpSource):
+    """AmpSource whose ADC1 / ADC2 samples of one acquisition are the generator's turned by one common phase, so that
+    the V sample grid lies d from the crest (18b.5): the ADC1 call holding the acquisition's item 0 (path.idx not
+    None, idx[0] == 0) sets rot = exp(j (d - phase of gn at that item)), so item j has the phase d + j 360 f P (45
+    deg at 100 kHz: the crest and the trough both d from the nearest sample); every later call (the rest of ADC1,
+    ADC2 with its item 0 included, DAT reads) uses that rot. Mode 'A' d = D_MAX fixed, 'B' d = 0, 'C' d uniform on
+    [0, D_MAX] drawn anew at each such ADC1 call from one random.Random(seed) kept in the source (critique S-3).
+    log: (adc, time of item 0, d) of every call holding item 0, for the check that ADC1 and ADC2 of one acquisition
+    got the same d (phase_log_check)."""
+
+    def __init__(self, a_v0, a_i0, theta_deg, mode, noise_lsb=M23_NOISE, seed=5):
+        import random
+        super().__init__(a_v0, a_i0, theta_deg, noise_lsb=noise_lsb)
+        check(mode in ('A', 'B', 'C'), 'PhaseAmp: mode %r' % (mode,))
+        self.mode, self.rnd, self.rot, self.log = mode, random.Random(seed), 1.0 + 0j, []
+        self.d = D_MAX if mode == 'A' else 0.0
+
+    def samples(self, path, adc, channel, times):
+        if adc in (1, 2) and path.idx is not None and path.idx and path.idx[0] == 0:
+            if adc == 1:
+                g = path.generator(times[:1])
+                if g and abs(g[0]) > 0:
+                    if self.mode == 'C':
+                        self.d = self.rnd.uniform(0.0, D_MAX)
+                    self.rot = cmath.exp(1j * (math.radians(self.d) - cmath.phase(g[0])))
+            self.log.append((adc, times[0], self.d))
+        return super().samples(RotPath(path, self.rot), adc, channel, times)
+
+
+def phase_src(mode, a_v0=B5_1K[0], a_i0=B5_1K[1], theta=B5_1K[2], seed=5):
+    return PhaseAmp(a_v0, a_i0, theta, mode, seed=seed)
+
+
+def phase_pps(src, cell, n, f=F100K):
+    """[(V p-p, I p-p)] (pp_of, unscaled) of n acquisitions of src at cell and f: per acquisition the ADC1 call
+    first, then ADC2, over the same 128 times (TIM1 period 1 / (8 f) at 100 kHz, S1.1), item numbers 0..127 (so
+    PhaseAmp sets its d as in the rig); acquisition k starts at 2.1 ms k + 0.37 us k (every start phase differs)."""
+    per = 1.0 / (128.0 * f) * (1 if f < 10000 else 4 if f < 100000 else 16)
+    out = []
+    for k in range(n):
+        t0 = k * (0.0021 + 3.7e-7)
+        times = [t0 + i * per for i in range(128)]
+        path = CellPath(cell, f)
+        row = []
+        for adc in (1, 2):
+            v = src.samples(path, adc, 0, times)
+            if isinstance(v, int):
+                v = [v] * 128
+            row.append(pp_of([max(0, min(4095, int(x))) for x in v]))
+        out.append(tuple(row))
+    return out
+
+
+def phase_log_check(src, what, n_min=50):
+    """The source's log (PhaseAmp.log): every ADC2 call holding item 0 follows an ADC1 one of the same acquisition
+    (item 0 times at most 80 us apart, half an acquisition at 100 kHz) and got its d; at least n_min ADC2 ones. At
+    most one ADC2 entry before the first ADC1 one is not judged: a source swapped in under OCAL_LOCK (m23_seed) can
+    get the ADC2 half of an acquisition whose ADC1 half the source before it made."""
+    last1, bad, n2, lead = None, [], 0, 0
+    for adc, t, d in src.log:
+        if adc == 1:
+            last1 = (t, d)
+            continue
+        if last1 is None:
+            lead += 1
+            continue
+        n2 += 1
+        if abs(t - last1[0]) > 80e-6 or d != last1[1]:
+            bad.append((round(t, 6), d, last1))
+    check(n2 >= n_min and not bad and lead <= 1, '%s: ADC2 acquisitions %d (at least %d), %d before the first ADC1 '
+          'one (at most 1), without the d of their ADC1 one %d: %r' % (what, n2, n_min, lead, len(bad), bad[:4]))
+    return n2
+
+
+def scale_hook(rig):
+    """Critique S-4: at every entry of fn_0800b20c (V) and fn_0800b000 (I) from meas_acq (LR inside it) r0 against the
+    raw p-p halfword fn_08007fd4 / fn_08007f38 stored (PP_ADDR) and the frequency word: expected pp_fw(raw, f)
+    (scaled at 100 kHz, raw below); accepted besides: 4095 with the channel saturated (maximum 4095 or minimum 0,
+    ocal_clip's default CLIP), PP_LO - 1 (rule 2's step up) and PP_LO for an expected value below PP_LO (the held low
+    p-p). rig.scale_log: (t, adc, f, raw, r0, kind) with kind 'exact' / 'sat' / 'rule2' / 'held' / 'bad'."""
+    L = lims()
+    a0, a1 = func_ranges(rig.s)['meas_acq']
+    rig.scale_log = []
+
+    def hw(uc, a):
+        return struct.unpack('<H', bytes(uc.mem_read(a, 2)))[0]
+
+    def mk(adc):
+        pa, ma, na = PP_ADDR[adc]
+
+        def hook(uc, addr, size, user):
+            lr = uc.reg_read(UC_ARM_REG_LR) & ~1
+            if not a0 <= lr < a1:
+                return
+            r0 = uc.reg_read(UC_ARM_REG_R0)
+            raw = hw(uc, pa)
+            f = struct.unpack('<I', bytes(uc.mem_read(V_FREQ, 4)))[0]
+            exp = pp_fw(raw, f)
+            if r0 == exp:
+                kind = 'exact'
+            elif r0 == 4095 and (hw(uc, ma) >= 4095 or hw(uc, na) == 0):
+                kind = 'sat'
+            elif r0 == L['PP_LO'] - 1:
+                kind = 'rule2'
+            elif r0 == L['PP_LO'] and exp < L['PP_LO']:
+                kind = 'held'
+            else:
+                kind = 'bad'
+            rig.scale_log.append((rig.m.now(), adc, f, raw, r0, kind))
+        return hook
+    for adc, name in ((1, 'fn_0800b20c'), (2, 'fn_0800b000')):
+        a = rig.s[name] & ~1
+        rig.m.uc.hook_add(UC_HOOK_CODE, mk(adc), begin=a, end=a)
+
+
+def scale_check(rig, what, n_min=20, f10k=False):
+    """S-4 on rig.scale_log: no 'bad' entry; per channel at least n_min 'exact' calls at 100 kHz whose raw p-p the
+    scale changed (pp_fw(raw) != raw), and with f10k at least n_min 'exact' calls at 10 kHz (r0 == raw there)."""
+    log = rig.scale_log
+    bad = [x for x in log if x[5] == 'bad']
+    n100 = [sum(1 for x in log if x[1] == adc and x[2] >= F100K and x[5] == 'exact' and x[3] != x[4]) for adc in (1, 2)]
+    n10 = [sum(1 for x in log if x[1] == adc and x[2] == 10000 and x[5] == 'exact') for adc in (1, 2)]
+    ok = not bad and min(n100) >= n_min and (not f10k or min(n10) >= n_min)
+    check(ok, '%s: ranging inputs: %d not as scaled (first %r), scaled exact at 100 kHz V / I %r, at 10 kHz %r (at '
+          'least %d)' % (what, len(bad), [(round(t, 4), a, f, raw, r0) for t, a, f, raw, r0, k in bad[:4]], n100, n10,
+                         n_min))
+    return n100, n10
+
+
+def b5_input(what, mode):
+    """m23l's input property (18b.5) on a second source of the 1K (phase_src) by the firmware's criteria at 100 kHz,
+    V and I p-p at LOWER and UPPER: mode A (d 22.5 deg) unscaled lower at most RH_LIM and upper at most PP_HI (the
+    18a rule steps up and keeps the upper cell), scaled lower above RH_LIM and upper above PP_HI; mode B (d 0)
+    unscaled lower at least 1805, upper above PP_HI; mode C over 400 acquisitions the lower V spans at least
+    1690 .. 1805 and the scaled lower stays above RH_LIM, the scaled upper above PP_HI at every acquisition (2A <=
+    p'); in every mode the upper unscaled at most 4094 (not saturated) and ADC1 / ADC2 with the same d (the log)."""
+    L = lims()
+    n = 400 if mode == 'C' else 50
+    p = phase_src(mode, seed=7)
+    lo, up = phase_pps(p, LOWER, n), phase_pps(p, UPPER, n)
+    phase_log_check(p, what + ' input', n_min=2 * n)
+    sc = lambda rows: [tuple(pp_fw(x, F100K) for x in r) for r in rows]
+    los, ups = sc(lo), sc(up)
+    col = lambda rows, c: [r[c] for r in rows]
+    rng = lambda rows, c: (min(col(rows, c)), max(col(rows, c)))
+    desc = 'V/I lower %r %r, upper %r %r; scaled lower %r %r, upper %r %r' % (
+        rng(lo, 0), rng(lo, 1), rng(up, 0), rng(up, 1), rng(los, 0), rng(los, 1), rng(ups, 0), rng(ups, 1))
+    nosat = max(max(r) for r in up) <= 4094
+    if mode == 'A':
+        ok = (max(max(r) for r in lo) <= L['RH_LIM'] and max(max(r) for r in up) <= L['PP_HI']
+              and min(min(r) for r in los) > L['RH_LIM'] and min(min(r) for r in ups) > L['PP_HI'])
+    elif mode == 'B':
+        ok = min(min(r) for r in lo) >= 1805 and min(min(r) for r in up) > L['PP_HI']
+    else:
+        ok = (min(col(lo, 0)) <= 1690 and max(col(lo, 0)) >= 1805 and min(min(r) for r in los) > L['RH_LIM']
+              and min(min(r) for r in ups) > L['PP_HI'])
+    check(ok and nosat, '%s input (mode %s): %s' % (what, mode, desc))
+    NOTES.append('%s input (mode %s): %s' % (what, mode, desc))
+
+
+def b5_routes(what, mode):
+    """m23l for one mode (18b.5): (1) start at 10 kHz (4 s), LCR_SET frequency 100 kHz (the acceptance sweep's
+    route); (2) plain start at 100 kHz; (3) lock UPPER 1 s and release; (4) lock LOWER 1 s and release, (2) .. (4)
+    in one rig. Expected after each: LOWER from 3 s on, no code change in the next 3 s. Every rig: the ranging
+    inputs as scaled (scale_check; the 10 kHz part of (1) unscaled) and ADC1 / ADC2 with one d per acquisition
+    (phase_log_check)."""
+    b5_input(what, mode)
+    src = phase_src(mode)
+    rig = m23_rig(src, freq=10000)
+    scale_hook(rig)
+    run_to(rig, rig.m.now() + 4.0)
+    rig.ask_ok('LCR_SET', bytes([2, 4]))            # setting 2 frequency, index 4 = 100 kHz (ctl.s tab_freq)
+    check(rig.rd(V_FREQ) == F100K, '%s route 1: frequency %d after LCR_SET' % (what, rig.rd(V_FREQ)))
+    t0 = rig.m.now()
+    m23_end(rig, t0, LOWER, 3.0, 3.0, what + ' route 1 (10 kHz, LCR_SET 100 kHz)')
+    scale_check(rig, what + ' route 1', f10k=True)
+    phase_log_check(src, what + ' route 1')
+    rig.watch.check(what=what + ' route 1')
+    src = phase_src(mode)
+    rig = m23_rig(src, freq=F100K)
+    scale_hook(rig)
+    t_up = rig.m.now()
+    m23_end(rig, t_up, LOWER, 3.0, 3.0, what + ' route 2 (plain start at 100 kHz)')
+    for k, seed in ((3, UPPER), (4, LOWER)):
+        w = '%s route %d (seed %r)' % (what, k, seed)
+        t_rel = m23_seed(rig, seed, w)
+        m23_end(rig, t_rel, LOWER, 3.0, 3.0, w)
+    scale_check(rig, what + ' routes 2..4')
+    phase_log_check(src, what + ' routes 2..4')
+    rig.watch.check(what=what + ' routes 2..4')
+    return True
+
+
+@case
+def m23la_b5_fixed_max():
+    """Revision 18b.5 m23l (B5, the 1K's two end cells at 100 kHz), mode A (d 22.5 deg fixed, the largest loss):
+    b5_routes."""
+    return b5_routes('m23la', 'A')
+
+
+@case
+def m23lb_b5_crest():
+    """Revision 18b.5 m23l, mode B (d 0): b5_routes."""
+    return b5_routes('m23lb', 'B')
+
+
+@case
+def m23lc_b5_random():
+    """Revision 18b.5 m23l, mode C (d uniform on [0, 22.5 deg], new per acquisition): b5_routes."""
+    return b5_routes('m23lc', 'C')
+
+
+@case
+def m23ld_b5_on_18a():
+    """Revision 18b.5 m23l on the revision 18a build (critique S-6: the case detects B5): MEAS_18A = the directory of
+    that build (APP_OWN.bin with CRC-32 0xcbb2a776, app_own.elf; required). Mode A (its input: b5_input), routes 1
+    and 3 of b5_routes. Expected: UPPER from 3 s on, no code change in the next 3 s, both times (the 18a rule
+    steps up on the sampled p-p and keeps the upper cell)."""
+    what = 'm23ld'
+    old = os.environ.get('MEAS_18A')
+    check(bool(old) and os.path.exists(os.path.join(old, 'APP_OWN.bin')) and os.path.exists(os.path.join(old, 'app_own.elf')),
+          '%s: MEAS_18A (the revision 18a build directory) not given or without APP_OWN.bin / app_own.elf' % what)
+    crc = zlib.crc32(open(os.path.join(old, 'APP_OWN.bin'), 'rb').read())
+    check(crc == 0xcbb2a776, '%s: MEAS_18A APP_OWN.bin CRC-32 0x%08x, not the 18a build 0xcbb2a776' % (what, crc))
+    b5_input(what, 'A')
+    src = phase_src('A')
+    rig = m23_rig(src, freq=10000, image=old)
+    run_to(rig, rig.m.now() + 4.0)
+    rig.ask_ok('LCR_SET', bytes([2, 4]))
+    check(rig.rd(V_FREQ) == F100K, '%s route 1: frequency %d after LCR_SET' % (what, rig.rd(V_FREQ)))
+    t0 = rig.m.now()
+    m23_end(rig, t0, UPPER, 3.0, 3.0, what + ' route 1 on the 18a build (B5: the upper cell kept)')
+    phase_log_check(src, what + ' route 1')
+    src = phase_src('A')
+    rig = m23_rig(src, freq=F100K, image=old)
+    run_to(rig, rig.m.now() + 3.0)
+    t_rel = m23_seed(rig, UPPER, what + ' route 3')
+    m23_end(rig, t_rel, UPPER, 3.0, 3.0, what + ' route 3 on the 18a build (B5: the upper cell kept)')
+    phase_log_check(src, what + ' route 3')
+    NOTES.append('%s: on the 18a build mode A ends %r after routes 1 and 3 (B5 detected)' % (what, UPPER))
+    return True
+
+
+HYST_2A = (1600.0, 1700.0, 1820.0)       # m23m: the lower cell's 2A of V and of I
+
+
+def hyst_src(two_a, mode, seed=5):
+    """m23m's source: PhaseAmp with V and I equal (a_v0 = 2A / 2 at c5 0; a_i0 = a_v0 / 10, so A_I = a_v0 at c6 0, c8
+    1), theta 0."""
+    a = two_a / 2.0
+    return PhaseAmp(a, a / 10.0, 0.0, mode, seed=seed)
+
+
+def hyst_expected(two_a, mode):
+    """m23m's end cell (18b.5, critique S-5): 1600 UPPER, 1820 LOWER in every mode; 1700 (inside the 100 kHz band)
+    mode A (d 22.5 deg: p' = 2A) UPPER, mode B (d 0: p' = 1.0824 x 2A) LOWER, mode C (d uniform) LOWER."""
+    if two_a == 1600.0:
+        return UPPER
+    if two_a == 1820.0:
+        return LOWER
+    return UPPER if mode == 'A' else LOWER
+
+
+def hyst_input(what, two_a, mode):
+    """m23m's input property by the firmware's criteria on a second source (seed 7), p' = pp_fw at 100 kHz of V and
+    I at LOWER and UPPER (400 acquisitions in mode C, else 50): 1600: lower p' at most RH_LIM, upper p' in [PP_LO,
+    PP_HI] (steps up, stays); 1820: lower p' above RH_LIM and at most PP_HI, upper p' above PP_HI (no step up, steps
+    down); 1700 mode A as 1600, mode B as 1820, mode C every block of RH_N lower p' with a maximum above RH_LIM (no
+    bucket allows the step up) and at least 10 runs of three upper p' above PP_HI per channel (rule 1 steps down)."""
+    L = lims()
+    n = 400 if mode == 'C' else 50
+    p = hyst_src(two_a, mode, seed=7)
+    lo = [tuple(pp_fw(x, F100K) for x in r) for r in phase_pps(p, LOWER, n)]
+    up = [tuple(pp_fw(x, F100K) for x in r) for r in phase_pps(p, UPPER, n)]
+    col = lambda rows, c: [r[c] for r in rows]
+    desc = "p' lower V %d..%d I %d..%d, upper V %d..%d I %d..%d" % (
+        min(col(lo, 0)), max(col(lo, 0)), min(col(lo, 1)), max(col(lo, 1)),
+        min(col(up, 0)), max(col(up, 0)), min(col(up, 1)), max(col(up, 1)))
+    steps_up = (max(max(r) for r in lo) <= L['RH_LIM'] and min(min(r) for r in up) >= L['PP_LO']
+                and max(max(r) for r in up) <= L['PP_HI'])
+    steps_down = (min(min(r) for r in lo) > L['RH_LIM'] and max(max(r) for r in lo) <= L['PP_HI']
+                  and min(min(r) for r in up) > L['PP_HI'] and max(max(r) for r in up) <= 4094)
+    if two_a == 1600.0 or (two_a == 1700.0 and mode == 'A'):
+        ok = steps_up
+    elif two_a == 1820.0 or (two_a == 1700.0 and mode == 'B'):
+        ok = steps_down
+    else:
+        b = min(min(blockmax(col(lo, c), L['RH_N'])) for c in (0, 1))
+        r3 = [runs3([x > L['PP_HI'] for x in col(up, c)]) for c in (0, 1)]
+        desc += ', smallest %d-block lower maximum %d, runs of three upper above PP_HI V / I %r' % (L['RH_N'], b, r3)
+        ok = (b > L['RH_LIM'] and min(r3) >= 10 and max(max(r) for r in lo) <= L['PP_HI']
+              and max(max(r) for r in up) <= 4094)
+    check(ok, '%s input (2A %d, mode %s): %s' % (what, two_a, mode, desc))
+    NOTES.append('%s input (2A %d, mode %s): %s' % (what, two_a, mode, desc))
+
+
+def hyst_mode(what, mode):
+    """m23m for one mode (18b.5 with critique S-5): for each 2A of HYST_2A the input (hyst_input), then seeds LOWER and
+    UPPER by OCAL_LOCK (1 s, the source swapped under the lock) and release, one rig at 100 kHz. Expected:
+    hyst_expected's cell; 1600 / 1820: from 3 s on, no change in the next 3 s; 1700: at most one code change after
+    1.5 s, none from 3 s to 10 s, the cell at 10 s. The ranging inputs as scaled (scale_check) at the end."""
+    for two_a in HYST_2A:
+        hyst_input(what, two_a, mode)
+    rig = m23_rig(hyst_src(HYST_2A[0], mode), freq=F100K)
+    scale_hook(rig)
+    run_to(rig, rig.m.now() + 3.0)
+    for two_a in HYST_2A:
+        end = hyst_expected(two_a, mode)
+        for seed in (LOWER, UPPER):
+            w = '%s 2A %d seed %r' % (what, two_a, seed)
+            src = hyst_src(two_a, mode)
+            t_rel = m23_seed(rig, seed, w, source=src)
+            if two_a == 1700.0:
+                m23_end(rig, t_rel, end, 3.0, 7.0, w)
+                late = changes_of(rig, t_rel + 1.5)
+                check(len(late) <= 1, '%s: %d code changes after 1.5 s (at most 1): %r'
+                      % (w, len(late), [(round(t - t_rel, 3), c) for t, c in late[:6]]))
+            else:
+                m23_end(rig, t_rel, end, 3.0, 3.0, w)
+            phase_log_check(src, w)
+    scale_check(rig, what)
+    rig.watch.check(what=what)
+    return True
+
+
+@case
+def m23ma_hyst_fixed_max():
+    """Revision 18b.5 m23m (the 100 kHz hysteresis band), mode A (d 22.5 deg): hyst_mode."""
+    return hyst_mode('m23ma', 'A')
+
+
+@case
+def m23mb_hyst_crest():
+    """Revision 18b.5 m23m, mode B (d 0): hyst_mode."""
+    return hyst_mode('m23mb', 'B')
+
+
+@case
+def m23mc_hyst_random():
+    """Revision 18b.5 m23m, mode C (d uniform on [0, 22.5 deg], new per acquisition): hyst_mode."""
+    return hyst_mode('m23mc', 'C')
 
 
 # ---------------------------------------------------------------- profile

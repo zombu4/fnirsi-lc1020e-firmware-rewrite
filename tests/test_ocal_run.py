@@ -5,8 +5,8 @@ on our build in the emulator and on a canned meter.
 Usage (from the repository root, after `make -C starter`, `make -C bootloader slot` and
 `make -C firmware own`):
     <python with unicorn 2.1.4> tests/test_ocal_run.py [case-name-prefix ...]
-The h cases need no emulator (any python3 -I). RUN LIMIT: one process per case: h_helpers, the twelve
-h_off_* cases of revision 8 (below), u01, u02, u03, u04, u05a, u05b.
+The h cases need no emulator (any python3 -I). RUN LIMIT: one process per case: h_helpers, h_reading,
+the twelve h_off_* cases of revision 8 (below), u01, u02, u03, u04, u05a, u05b.
 
 Rig: test_own_control.Ctl (tests/test_own_control.py 454: mode 'app' with timing, USB, the
 measurement path) with the area erased (test_own_ocal.ocal_patch()). EmuMeter is a tools/lc1020e.py
@@ -32,6 +32,9 @@ midpoint 2048, the 300-count rule of 3.3), and marginal (not asserted) in betwee
 Cases:
   h    the helpers, check()'s refusals, the whitelist, the keep-alive bound, the restore with status
        3 / 4, runfile()'s frequency drop, the CLI parsing (canned meter, no emulator)
+  h_reading  revision 18a.5 (an autoranged record is judged only when the next record carries its
+       cell) and B4 (the overload record of a locked saturating cell in _reading and _windows) on a
+       scripted canned meter (ScriptMeter), no emulator
   u01  sequence on 1 kohm, fi 2 level 1, speed 0: whitelist, backups, no flash operation, RUNFILE
        mapping from the logged hex, verdicts, clean windows (code hooks), restore
   u02  terminals: 1 kohm, short, open, short at fi 2 level 1: expected window counts from the model
@@ -116,11 +119,11 @@ def ref_window(r, fi, li, target, auto):
 
 
 def ref_keep(r, cell, keep_min=300.0):
-    """The neighbour / bridge keep rule: codes, N >= 3, finite, flags 0, class 1, both
-    amplitudes >= 300."""
+    """The neighbour / bridge keep rule: codes, N >= 3, finite, flags 0, class 1 (bit 0 of the class byte;
+    bit 1 is the reference channel, capability bit 29, PROTOCOL.md 16.3), both amplitudes >= 300."""
     vals = (r['z_re'], r['z_im'], r['a_v'], r['a_i'], r['s2v'], r['s2i'])
     return ((r['c8'], r['c6'], r['c5']) == tuple(cell) and r['n'] >= 3 and all(math.isfinite(v) for v in vals)
-            and r['flags'] == 0 and r['cls'] == 1 and r['a_v'] >= keep_min and r['a_i'] >= keep_min)
+            and r['flags'] == 0 and r['cls'] & 1 == 1 and r['a_v'] >= keep_min and r['a_i'] >= keep_min)
 
 
 def ref_neighbours(cell):
@@ -442,6 +445,132 @@ def h_helpers_refusals_restore_and_cli():
     return True
 
 
+class ScriptMeter(FakeMeter):
+    """FakeMeter whose OCAL_RAW and OCAL_LOCK answer from a timeline [(t, 64 raw bytes)]: the last entry
+    with t <= clock.now() (the record the meter would hold then)."""
+
+    def __init__(self, clock, timeline):
+        FakeMeter.__init__(self)
+        self.clock, self.timeline = clock, timeline
+
+    def request(self, cmd, payload=b'', timeout=None, on_frame=None):
+        C = lc1020e.C
+        if cmd in (C['OCAL_RAW'], C['OCAL_LOCK']):
+            self.sent.append((cmd, bytes(payload)))
+            if cmd == C['OCAL_LOCK']:
+                self.lock = bytes(payload) != R.RELEASE
+            return 0, [r for t, r in self.timeline if t <= self.clock.now() + 1e-9][-1]
+        return FakeMeter.request(self, cmd, payload, timeout, on_frame)
+
+
+def script_collector(timeline, locked=False, sweep=False):
+    """A checked collector on a ScriptMeter (fi 2 = 1000 Hz, level index 1 = 0.3 V, bias 0). sweep: a
+    SweepCollector (its _windows), checked by Collector.check only: the ScriptMeter's canned INFO is not the
+    subject here, and SweepCollector.check adds only the capability bits 28 / 29 test."""
+    clock = FakeClock()
+    fm = ScriptMeter(clock, timeline)
+    if sweep:
+        plan = R.Plan([R.Part('r1k', 'resistor', 1000.0)], fis=(2,), levels=(1,))
+        col = R.SweepCollector(fm, clock, lambda p, a: None, ListLog(), plan)
+        R.Collector.check(col, tempfile.mkdtemp(prefix='ocal_run_h_'))
+    else:
+        col = new_h_collector(fm, clock=clock)
+        col.check(tempfile.mkdtemp(prefix='ocal_run_h_'))
+    col.ctx = {'step': 'h'}
+    col.locked = fm.lock = locked
+    return col, fm, clock
+
+
+@case
+def h_reading_pair_and_overload():
+    """Revision 18a.5 and B4 in tools/ocal_run.py on a canned meter (no emulator). Records 1 s apart,
+    cells (c8, c6, c5). Auto rule: (a) the candidate w11 in cell A, w12 in cell B, w13 in B: w11 logged
+    'skipped: cell changed after it', w13 judged (kept); (b) cells alternating every record: 'no window'
+    within the limit of 5 s from the first candidate; (c) w11 in A, then w13 (w12 never read), w14 in A:
+    w11 skipped ('window + 1 not read'), w14 judged. Locked (neighbour rule, codes X): (d) w11 = ref + 1 is
+    the overload record of X (N 0, flags 3, NaN): 'overload' at once, not the carry-over skip; (e) an
+    overload record of another cell in ref + 1 is the carry-over skip, the next window of X is kept;
+    (f) _windows on X: the overload record of X ends the wait at once, in the flagged records. Each
+    scripted input's property (cells, windows, overload fields) is checked first."""
+    nan = float('nan')
+    A, B, X, Y = (1, 3, 2), (2, 0, 2), (1, 2, 3), (1, 3, 3)
+
+    def rec(w, cell, lock=0, **kw):
+        return raw_bytes(window=w, c8=cell[0], c6=cell[1], c5=cell[2], lock=lock, **kw)
+
+    def ovl(w, cell):
+        return rec(w, cell, lock=1, n=0, flags=3, z=complex(nan, nan), a_v=nan, a_i=nan)
+
+    def inputs(tl, what):
+        """The input property: window numbers rising, the cells as stated (ref_raw, independent of ocal_run)."""
+        rs = [ref_raw(r.hex()) for t, r in tl]
+        check(all(b['window'] > a['window'] for a, b in zip(rs, rs[1:])), '%s input: windows %r'
+              % (what, [r['window'] for r in rs]))
+        return rs
+    part = R.Part('r1k', 'resistor', 1000.0)
+    # (a)
+    tl = [(0.0, rec(10, A)), (1.0, rec(11, A)), (2.0, rec(12, B)), (3.0, rec(13, B))]
+    rs = inputs(tl, '(a)')
+    check((rs[1]['c8'], rs[1]['c6'], rs[1]['c5']) == A and (rs[2]['c8'], rs[2]['c6'], rs[2]['c5']) == B ==
+          (rs[3]['c8'], rs[3]['c6'], rs[3]['c5']), '(a) input cells')
+    col, fm, clock = script_collector(tl)
+    v, r = col._reading(10, 10.0, 'auto', 2, 1, part)
+    sk = [x for x in decisions(col.log) if x['verdict'].startswith('skipped')]
+    check(v == 'kept' and r.window == 13 and R.cell_of(r) == B, '(a) %s window %r' % (v, r and r.window))
+    check(len(sk) == 1 and sk[0]['window'] == 11 and sk[0]['verdict'].startswith('skipped: cell changed after it'),
+          '(a) skips %r' % sk)
+    # (b)
+    tl = [(0.0, rec(10, A))] + [(float(k), rec(10 + k, A if k % 2 else B)) for k in range(1, 30)]
+    rs = inputs(tl, '(b)')
+    check(all((a['c8'], a['c6'], a['c5']) != (b['c8'], b['c6'], b['c5']) for a, b in zip(rs[1:], rs[2:])),
+          '(b) input: two consecutive records in one cell')
+    col, fm, clock = script_collector(tl)
+    v, r = col._reading(10, 5.0, 'auto', 2, 1, part)
+    t_first = min(l['t'] for l in col.log.lines if l.get('cmd') == 'OCAL_RAW' and l['rec']['window'] == 11)
+    check(v == 'no window' and r is None and clock.now() - t_first <= 5.0 + col.plan.poll + 1e-3,
+          '(b) %s at %.2f s, first candidate read at %.2f s' % (v, clock.now(), t_first))
+    # (c)
+    tl = [(0.0, rec(10, A)), (0.95, rec(11, A)), (1.12, rec(12, A)), (1.15, rec(13, A)), (3.0, rec(14, A))]
+    inputs(tl, '(c)')
+    col, fm, clock = script_collector(tl)
+    v, r = col._reading(10, 10.0, 'auto', 2, 1, part)
+    sk = [x for x in decisions(col.log) if x['verdict'].startswith('skipped')]
+    seen = {l['rec']['window'] for l in col.log.lines if l.get('cmd') == 'OCAL_RAW'}
+    check(11 in seen and 12 not in seen, '(c) input: records read %r (11 read, 12 stepped over expected)'
+          % sorted(seen))
+    check(v == 'kept' and r.window == 14 and len(sk) == 1 and sk[0]['window'] == 11
+          and sk[0]['verdict'].startswith('skipped: window + 1 not read'), '(c) %s %r, skips %r'
+          % (v, r and r.window, sk))
+    # (d)
+    tl = [(0.0, rec(10, X, lock=1)), (0.5, ovl(11, X)), (1.5, rec(12, X, lock=1))]
+    rs = inputs(tl, '(d)')
+    check(rs[1]['n'] == 0 and rs[1]['flags'] & 3 == 3 and math.isnan(rs[1]['a_i'])
+          and (rs[1]['c8'], rs[1]['c6'], rs[1]['c5']) == X, '(d) input: overload record %r' % rs[1])
+    col, fm, clock = script_collector(tl, locked=True)
+    v, r = col._reading(10, 3.0, 'neighbour', 2, 1, part, codes=X)
+    check(v == 'overload' and r is not None and r.window == 11 and clock.now() < 1.5, '(d) %s %r at %.2f s'
+          % (v, r and r.window, clock.now()))
+    # (e)
+    tl = [(0.0, rec(10, X, lock=1)), (0.5, ovl(11, Y)), (1.5, rec(12, X, lock=1))]
+    rs = inputs(tl, '(e)')
+    check((rs[1]['c8'], rs[1]['c6'], rs[1]['c5']) == Y != X, '(e) input cells')
+    col, fm, clock = script_collector(tl, locked=True)
+    v, r = col._reading(10, 3.0, 'neighbour', 2, 1, part, codes=X)
+    sk = [x for x in decisions(col.log) if x['verdict'].startswith('skipped: flags')]
+    check(v == 'kept' and r.window == 12 and len(sk) == 1 and sk[0]['window'] == 11, '(e) %s %r, skips %r'
+          % (v, r and r.window, sk))
+    # (f)
+    tl = [(0.0, rec(10, X, lock=1)), (0.5, ovl(11, X)), (1.5, rec(12, X, lock=1))]
+    inputs(tl, '(f)')
+    col, fm, clock = script_collector(tl, locked=True, sweep=True)
+    got, times, flagged = col._windows(X, 3, 10, 0.0, 2, 1, 0, limit=3.0)
+    ov = [x for x in decisions(col.log) if x['verdict'] == 'overload']
+    check(not got and [f.window for f in flagged] == [11] and len(ov) == 1 and ov[0]['window'] == 11
+          and clock.now() < 1.5, '(f) got %d, flagged %r, decisions %r at %.2f s'
+          % (len(got), [f.window for f in flagged], ov, clock.now()))
+    return True
+
+
 # ---------------------------------------------------------------------------------------------
 # emulator rig (u)
 # ---------------------------------------------------------------------------------------------
@@ -517,19 +646,20 @@ def make_rig(src):
 
 
 def code_hooks(rig):
-    """Code hooks at meas_change and meas_publish entry: changes [t], closes {window: t} (meas_publish
-    adds 1 to MO_SEQ and takes the record, so the closing window is MO_SEQ + 1 at its entry)."""
+    """Code hooks at meas_change and ocal_raw entry: changes [t], closes {window: t}. Every record is taken
+    by ocal_raw after MO_SEQ + 1 (meas_publish at a window close, meas_acq for the overload record of a
+    locked saturating cell, revision 18a B4), so the record's window is MO_SEQ at its entry."""
     O, T, M, U = emu()
     from unicorn import UC_HOOK_CODE
     changes, closes = [], {}
     a = rig.s['meas_change'] & ~1
     rig.m.uc.hook_add(UC_HOOK_CODE, lambda uc, ad, s, u: changes.append(rig.m.now()), begin=a, end=a)
 
-    def pub(uc, ad, s, u):
-        w = (struct.unpack('<I', uc.mem_read(O.OWN_MEAS + O.MO['SEQ'], 4))[0] + 1) & 0xFFFFFFFF
+    def rec(uc, ad, s, u):
+        w = struct.unpack('<I', uc.mem_read(O.OWN_MEAS + O.MO['SEQ'], 4))[0] & 0xFFFFFFFF
         closes[w] = rig.m.now()
-    b = rig.s['meas_publish'] & ~1
-    rig.m.uc.hook_add(UC_HOOK_CODE, pub, begin=b, end=b)
+    b = rig.s['ocal_raw'] & ~1
+    rig.m.uc.hook_add(UC_HOOK_CODE, rec, begin=b, end=b)
     return changes, closes
 
 
@@ -752,8 +882,9 @@ def u03_overload_and_carry_over():
     """Overload verdict and the carry-over skip, 1 kohm at fi 0 (100 Hz: an
     acquisition takes 10 ms, so the three saturated acquisitions of the overload set come after the
     MEASURE that follows the lock): lock (c8 0, c6 0, c5 7) saturates ADC1, verdict "overload"
-    before t_cell; then the autoranged cell: the window w_l + 1 carries the flags of the saturated
-    acquisitions (no window closed since) and is skipped, the next one is kept; the skipped window
+    before t_cell, taken from the overload record of the locked cell (revision 18a B4: N 0, flags
+    bits 0 and 1, lock 1, Z_nom / A_V / A_I NaN); then the autoranged cell: the window w_l + 1 carries the flags of the saturated
+    acquisitions (those after the last overload record) and is skipped, the next one is kept; the skipped window
     starts after the lock request (hooks), so its flags predate its own acquisitions."""
     O, T, M, U = emu()
     src = O.ErrSource(lambda f: complex(1000.0, 0.0))
@@ -774,8 +905,12 @@ def u03_overload_and_carry_over():
     t0 = rig.m.now()
     w_l = col._lock(sat).window
     base, _ = col._measure()
-    v, _ = col._reading(w_l, plan.t_cell, 'neighbour', 0, 1, part, codes=sat, ovl_base=base)
+    v, orec = col._reading(w_l, plan.t_cell, 'neighbour', 0, 1, part, codes=sat, ovl_base=base)
     check(v == 'overload' and rig.m.now() - t0 < plan.t_cell, 'saturated cell: %s after %.2f s' % (v, rig.m.now() - t0))
+    # revision 18a B4: the verdict comes from the overload record of the locked cell (PROTOCOL.md 16.3)
+    check(orec is not None and R.cell_of(orec) == sat and orec.lock == 1 and orec.n == 0 and orec.flags & 3 == 3
+          and math.isnan(orec.z_re) and math.isnan(orec.a_v) and math.isnan(orec.a_i),
+          'overload verdict not from the overload record: %r' % (orec,))
     col.ctx.update(lock=[a[2], a[1], a[0]])
     w2 = col._lock(a).window
     base, _ = col._measure()
@@ -1656,12 +1791,23 @@ def _warm_collector(z_fn, t_on=0.0):
 @case
 def h_off_warmup():
     """h-off-warmup: the run starts only when the meter has been on 30 min (STATE time) and the last five
-    readings lie within 30 ppm of their mean; a 1K still drifting 20 ppm per minute stops the run after
-    90 min with the readings."""
+    readings lie within 30 ppm of their mean; a 1K still drifting stops the run after 90 min with the
+    readings. Input property checked first, against the warm-up criterion: the drift rate is chosen so that
+    five readings at the warm-up period, noise-free, lie at least 30 ppm + 6 SD from their mean, the SD being
+    the reading noise of the first (steady) part on the same model (20 ppm per minute did not have that
+    property: on 2026-12-01 its five last readings fell within 29.5 ppm of their mean)."""
     col, m, clock = _warm_collector(None, t_on=0.0)
     col.warmup(col.plan.parts[0])
     check(clock.now() >= 1800.0 - 1e-6, 'started after %.0f s' % clock.now())
-    drift = lambda name, fi, bias, t, mm: complex(1000.0 * (1.0 + 20e-6 * t / 60.0), 0.0)
+    steady = [float(x) for l in col.log.lines if l.get('event') == 'warm-up' for x in l['readings_ppm']]
+    check(len(steady) >= 5, 'input: %d steady readings for the noise' % len(steady))
+    mean = sum(steady) / len(steady)
+    sd = math.sqrt(sum((x - mean) ** 2 for x in steady) / (len(steady) - 1))
+    rate = 60.0                                   # ppm per minute
+    span = rate * R.WARM_PERIOD / 60.0 * (R.WARM_N - 1)
+    check(span / 2.0 >= R.WARM_TOL * 1e6 + 6.0 * sd, 'input: drift %.0f ppm/min gives a five-reading deviation of '
+          '%.1f ppm, needs >= %.1f + 6 x %.2f' % (rate, span / 2.0, R.WARM_TOL * 1e6, sd))
+    drift = lambda name, fi, bias, t, mm: complex(1000.0 * (1.0 + rate * 1e-6 * t / 60.0), 0.0)
     col, m, clock = _warm_collector(drift, t_on=3600.0)
     t0 = clock.now()
     try:

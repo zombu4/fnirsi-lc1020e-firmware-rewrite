@@ -1072,6 +1072,11 @@ ADC2 max / min / midpoint u16 (of the last acquisition), test amplitude f32 (cap
 the OCAL_LEVEL amplitude the DAC table in use was built with, 0 = the level; before bit 28: pad 4,
 0).
 
+Under OCAL_LOCK a cell whose acquisitions saturate closes no window; from the third saturated
+acquisition in a row taken after the settle time an overload record is taken instead, every T_win
+(1 / 0.5 / 0.25 s at speed 0 / 1 / 2): window + 1, N 0, flags bits 0 and 1, Z_nom, A_V, A_I NaN,
+sigma^2 not of this record, ADC extremes of the last acquisition.
+
 ### 16.4 OCAL_WRITE, OCAL_ROLLBACK
 
 A chunk at offset 0 starts a new transfer; another chunk must start at the offset the previous
