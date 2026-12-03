@@ -292,16 +292,35 @@ own_stg_b0d8:
 	b.w	fn_0800b0d8
 
 @ own_stg_87d4 - 0x08028192: stage 10, then fn_080087d4 (the word 0x40007400, fn_08008814).
+@   Before it, DAC_CTRL CH1EN (bit 0, as fn_08008590 with r0 = 0 addresses it) is cleared:
+@   fn_080087d4 writes the trigger selection T1SEL, which the user manual 10.3.4 note 1 allows
+@   only while the channel is disabled, and after a soft restart (ctl.s soft_restart, the slot
+@   bootloader's slot_soft_restart: no chip reset) the channel is still enabled from the image
+@   that ran before (revision 18e critique S1). fn_080087d4 enables it again after T1SEL.
+@   Revision 18f (B8): then own_metro_setup (meas.s) sets up TIM5 as the metronome, once per
+@   program start, with the DAC channel already off (its TRGO pulse reaches no DAC). Then r2 = 0:
+@   fn_080087d4 pushes r2 into the word +8 of its block, and fn_080085a8 ORs that word into
+@   DAC_CTRL with the trigger selection (periph_34.s fn_080085a8: (w0 | w1 | w2 | w3) << 0); V1.1
+@   left r2 as fn_0800b0d8 left it (1 from fn_080093b8 at range 0: CH1EN set by the same store
+@   as T1SEL), and own_metro_setup's calls change it. With 0 the T1SEL store keeps CH1EN 0 and
+@   fn_08008590 sets it after. r0, r1, r3 are not read by fn_080087d4 (it stores its block words
+@   +0, +4, +0xC itself), r4 is kept for the caller (0x2000057C, system_40.s after 0x08028192).
 	.global	own_stg_87d4
 	.thumb_func
 	.type	own_stg_87d4, %function
 own_stg_87d4:
-	push	{r0, r1}
-	ldr	r0, =BOOT_PROG
-	movs	r1, #STG_87D4
-	strb	r1, [r0]
-	pop	{r0, r1}
-	b.w	fn_080087d4
+	push	{r4, lr}		@ lr for the call below; r4 for an 8-byte aligned stack
+	ldr	r0, =BOOT_PROG		@ the start-up stage byte
+	movs	r1, #STG_87D4		@ stage 10
+	strb	r1, [r0]		@ stored before what it names
+	ldr	r0, =0x40007400		@ DAC_CTRL
+	ldr	r1, [r0]		@ r1 = DAC_CTRL as the last program left it
+	bic	r1, r1, #1		@ CH1EN = 0: the channel off before its trigger selection changes
+	str	r1, [r0]		@ DAC channel 1 off
+	bl	own_metro_setup		@ 18f: TIM5 counting, one TRGO per 1 us, from here to the end
+	movs	r2, #0			@ fn_080087d4's block word +8: nothing more ORed into DAC_CTRL
+	pop	{r4, lr}		@ lr = the return into the start-up sequence
+	b.w	fn_080087d4		@ DAC_CTRL (T1SEL 001 = TIM8), own_dac_setup; returns to the caller
 
 @ own_stg_8024 - 0x08028196: stage 11, then fn_08008024 (the channel block 0x40020494 and the
 @   register block 0x40021C00 with its two waits, measure_32.s).

@@ -43,9 +43,9 @@ Probes (hooks of this file, Probe below), each record with the emulated time:
     0x200163A7 before main, RAM only, before own_load.
 
 Expected values come from the specification text, the DUT model (z) or the captured buffers (float64
-recomputation), each named per check. RUN LIMIT: the cases are 44 runs of this file at most (one per
-case prefix: m01..m14, m17, m18a..m18e, m19..m21, m22a, m22b, m23a..m23k, m23la..m23ld, m23ma..m23mc, p01); the
-cases themselves start at most a few rigs each.
+recomputation), each named per check. RUN LIMIT: the cases are 45 runs of this file at most (one per
+case prefix: m01..m14, m17, m18a..m18e, m19..m21, m22a, m22b, m23a..m23k, m23la..m23ld, m23ma..m23mc, m24,
+p01); the cases themselves start at most a few rigs each.
 m23a..m23k (MEASUREMENT_FIX_DESIGN.md revision 18 / 18a, the deterministic auto-ranging) seed through
 OCAL_LOCK over USB; m23h needs, and m23a also runs when given, MEAS_OLD=<the firmware/build/own directory of
 commit 6098963> (APP_OWN.bin and app_own.elf) in the environment: the same input on that build.
@@ -70,7 +70,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_own_control as T  # noqa: E402
 from test_own_control import Ctl, KeyPad, check, f32, block_with, copy_image  # noqa: E402
 from meter_model import Meter, VENDOR_APP, SET_A, SET_B, nm, REPO, APP, APP_END  # noqa: E402
-from measure_model import MeasurePath, DutSource, TIM1, TIM6, RANGE_OHM, GAIN  # noqa: E402
+from measure_model import MeasurePath, DutSource, TIM1, TIM5, TIM8, RANGE_OHM, GAIN  # noqa: E402
 from usb_host import UsbDevice  # noqa: E402
 
 CASES = []
@@ -245,17 +245,18 @@ def settings(**words):
     return block_with(**{'0x%08x' % names[k]: v for k, v in words.items()})
 
 
-def own_rig(source, block=None, usb=False, keys_at_start=0, panel=False, image=None, **words):
+def own_rig(source, block=None, usb=False, keys_at_start=0, panel=False, image=None, cpi=5, **words):
     """Our build with the settings block (block or settings(**words)) in copies A and B, the table watch
     and the probe armed from reset, run to the main loop; panel: the panel model logs every RAMWR window
     (test_own_control.Panel); image: a firmware/build/own directory of another commit (APP_OWN.bin and
-    app_own.elf) put in place of ours, the application area erased first (m23h: the 6098963 build)."""
+    app_own.elf) put in place of ours, the application area erased first (m23h: the 6098963 build); cpi:
+    the emulated core cycles per instruction (meter_model set_timing, Ctl's default 5)."""
     blk = block if block is not None else settings(**words)
     def other_image(m):
         m.put(APP, b'\xff' * (APP_END - APP))
         m.load_own(os.path.join(image, 'APP_OWN.bin'), os.path.join(image, 'app_own.elf'))
     rig = Ctl(a=copy_image(blk, 2), b=copy_image(blk, 1), usb=usb, source=source, panel=panel,
-              patch=other_image if image is not None else None)
+              patch=other_image if image is not None else None, cpi=cpi)
     rig.s = rig.m.app_sym                 # the symbols of the image in use (Ctl read them before the patch)
     rig.block = blk
     rig.vendor = False
@@ -566,10 +567,13 @@ def is_set(p):
 
 @case
 def m01_timing():
-    """S1.1: TIM1 AR = 144e6 / (k f) - 1 (k = 128 / 32 / 8) at all five frequencies; TIM6 AR and the DAC
-    table length (DMA2 ch3 count) by fn_08008814's formula AR = 72e6 / f / n - 1 with n = 150 at 120 Hz
-    (AR 3999, exactly 120 Hz), otherwise the vendor's n (180 below 100 kHz, 36 above): the same TIM6 and
-    table as the vendor build at the other frequencies; the generator frequency of the model is f."""
+    """S1.1: TIM1 AR = 144e6 / (k f) - 1 (k = 128 / 32 / 8) at all five frequencies; the table timer's AR
+    (TIM8 since revision 18f, DAC_CTRL T1SEL 001; the 144 MHz TIM1/8 clock) = 144e6 / f / n - 1 and the
+    DAC table length (DMA2 ch3 count) n = 150 at 120 Hz (AR 7999, exactly 120 Hz), otherwise the vendor's
+    n (180 below 100 kHz, 36 above); at those frequencies TIM8's period is the vendor's TIM6 step,
+    2 x (72e6 / f / n) ticks of 144 MHz; DAC_CTRL 0x100F (CH1EN, B1EN, T1EN, T1SEL 001, DMA1EN; revision
+    18f: own_stg_87d4 passes r2 = 0, so fn_080087d4 ORs nothing more in); the generator frequency of the
+    model is f."""
     for f in FREQS:
         rig = own_rig(DutSource('R', 1000.0), freq=f)
         rig.run(0.2)
@@ -577,12 +581,15 @@ def m01_timing():
         ar1 = rig.meas.tim[TIM1].reg(0x2C)
         check(ar1 == 144000000 // (k * f) - 1, '%d Hz: TIM1 AR %d, expected %d' % (f, ar1, 144000000 // (k * f) - 1))
         n = 150 if f == 120 else 180 if f < 100000 else 36
-        ar6 = rig.meas.tim[TIM6].reg(0x2C)
-        check(ar6 == 72000000 // f // n - 1, '%d Hz: TIM6 AR %d, expected %d' % (f, ar6, 72000000 // f // n - 1))
+        ar8 = rig.meas.tim[TIM8].reg(0x2C)
+        check(ar8 == 144000000 // f // n - 1, '%d Hz: TIM8 AR %d, expected %d' % (f, ar8, 144000000 // f // n - 1))
+        check(rig.meas.dac['ctrl'] == 0x100F, '%d Hz: DAC_CTRL 0x%X, expected 0x100F (T1SEL 001 = TIM8)'
+              % (f, rig.meas.dac['ctrl']))
         check(rig.meas.dma[1][2].init == n, '%d Hz: DAC table %d entries, expected %d' % (f, rig.meas.dma[1][2].init, n))
         if f != 120:
             nv = 180 if f < 100000 else 36
-            check(ar6 == 72000000 // f // nv - 1 and n == nv, '%d Hz: TIM6 / table differ from the vendor formula' % f)
+            check(ar8 + 1 == 2 * (72000000 // f // nv) and n == nv,
+                  '%d Hz: TIM8 period / table differ from the vendor TIM6 step' % f)
         check(abs(rig.meas.frequency() - f) <= 1e-9 * f, '%d Hz: generator %.9f Hz' % (f, rig.meas.frequency()))
         rig.watch.check(what='m01 %d Hz' % f)
     return True
@@ -3408,6 +3415,124 @@ def m23mb_hyst_crest():
 def m23mc_hyst_random():
     """Revision 18b.5 m23m, mode C (d uniform on [0, 22.5 deg], new per acquisition): hyst_mode."""
     return hyst_mode('m23mc', 'C')
+
+
+# ---------------------------------------------------------------- m24 generator phase (revision 18e)
+
+# LCR_SET steps, each a change and so a measurement restart (dset.s: ds_check answers an unchanged value
+# without one; the routines call fn_08009f10): speed toggled 0 <-> 1 (id 6), level toggled 0.1 V <-> 0.3 V
+# (id 3, value index 0 / 1; 0.6 V can be refused with a bias), frequency by value index (id 2: 100, 120,
+# 1000, 10000, 100000, 60, test_own_dset.py LCR): speed and level at 10 kHz, 10 kHz -> 1 kHz -> 10 kHz,
+# then every other frequency.
+M24_STEPS = (('speed',), ('speed',), ('freq', 2), ('freq', 3), ('level',), ('level',), ('speed',), ('freq', 4),
+             ('freq', 5), ('freq', 0), ('freq', 1), ('freq', 2), ('freq', 3))
+M24_FREQ = (100, 120, 1000, 10000, 100000, 60)
+M24_LEVEL = (0x3DCCCCCD, 0x3E99999A)           # ctl.s tab_level indices 0, 1
+M24_CPI = (5, 4)            # two instruction timings: the start may not depend on the CPU's timing
+M24_EPS = 1e-7              # radians: float64 rounding of the model's times (one ulp of ~8 s is 5.6e-10 rad
+                            # at 100 kHz, 18e critique S2); one TIM1 tick is 4.4e-3 rad there, so detection stays
+
+
+def wrap_m24(x, span):
+    """x reduced to (-span / 2, span / 2]."""
+    x = math.fmod(x, span)
+    if x > span / 2:
+        x -= span
+    elif x <= -span / 2:
+        x += span
+    return x
+
+
+@case
+def m24_gen_phase():
+    """Revisions 18e / 18f (B8, MEASUREMENT_FIX_DESIGN.md): after every measurement restart (speed, level and
+    frequency changes over LCR_SET, all six frequencies), at two instruction timings (cpi 5 and 4):
+    (a) the input first: TIM5 is the metronome of revision 18f, counting since the start-up (its start
+        before the first request, the same start at every restart: never reset or restarted), PSC 0,
+        AR 71, MMSEL 010, so its updates lie 72 / 72 MHz = 1 us apart, 36 APB1 clocks;
+    (b) the restart ran (fn_08009f10 after the request); TIM1 and TIM8 count (CTRL1 CNTEN read back),
+        both began after the request, at the same instant (own_gen_start: TIM1 trigger mode on TIM5
+        with MSMD, TIM8 trigger mode on TIM1's enable), and that instant is a TIM5 update (a whole
+        number of TIM5 periods after TIM5's start), so no instruction sets it;
+    (c) TIM8's first update, the first counted DAC trigger, lies a whole number of APB1 clocks after
+        TIM5's start: at the same place in the APB1 clock that latches the DAC trigger (manual
+        10.3.4) at every restart;
+    (d) the generator (the model's DAC output, measure_model generator()) at TIM1's first CC3 instant
+        (TIM1 start + CCDAT3 ticks) has the phase the hardware sequence gives: entry 0 of the table is
+        put out from TIM8's first update plus the DAC's 3 APB1 clocks (own_dac_setup's DR12CH1 write and
+        UDGN trigger, measure_model _dac_grid_calc), i.e. 2 pi (u - 1/2) / n + arg(bin 1 of the table)
+        with u = (t_cc3 - t_start8 - P8 - 3 / PCLK1) / P8, reduced modulo 2 pi / k (one sample period of
+        the k samples per signal period: any start sample gives the same set of sample phases);
+    (e) per frequency, that reduced phase (bin-1 phase of the table removed) is the same at every
+        restart and at both cpi values, within M24_EPS.
+    No model violation (a timer counter write while its start is pending is one)."""
+    by_f = {}
+    for cpi in M24_CPI:
+        rig = own_rig(DutSource('R', 1000.0), usb=True, cpi=cpi, freq=10000)
+        rig.run(0.5)
+        t5 = rig.meas.tim[TIM5]
+        t5_start = t5.t_start
+        clk5 = rig.meas.timer_clock(TIM5)
+        check(t5_start is not None and t5.running and t5.psc_shadow == 0 and t5.ar_shadow == 71
+              and (t5.reg(0x04) >> 4) & 7 == 2 and abs(clk5 - 72e6) <= 1e-3,
+              'm24 cpi %d: TIM5 not the 1 us metronome: start %r, running %r, PSC %d, AR %d, CTRL2 0x%X, %.3f Hz'
+              % (cpi, t5_start, t5.running, t5.psc_shadow, t5.ar_shadow, t5.reg(0x04), clk5))
+        p5 = (t5.ar_shadow + 1) * (t5.psc_shadow + 1) / clk5
+        check(abs(p5 * rig.meas.pclk1() - 36) <= 1e-9, 'm24 cpi %d: TIM5 period %.3e s is not 36 APB1 clocks' % (cpi, p5))
+        for step in M24_STEPS:
+            if step[0] == 'speed':
+                sid, idx = 6, 1 if rig.rd(V_SPEED) == 0 else 0
+            elif step[0] == 'level':
+                sid, idx = 3, 1 if rig.rd(V_LEVEL) == M24_LEVEL[0] else 0
+            else:
+                sid, idx = 2, step[1]
+                check(rig.rd(V_FREQ) != M24_FREQ[idx], 'm24: step %r changes nothing' % (step,))
+            t_req = rig.m.now()
+            n0 = len(rig.probe.f10)
+            rig.ask_ok('LCR_SET', bytes([sid, idx]))
+            rig.run(0.3)
+            what = 'm24 cpi %d, LCR_SET (%d, %d)' % (cpi, sid, idx)
+            check(len(rig.probe.f10) > n0 and rig.probe.f10[-1] > t_req, '%s: no fn_08009f10' % what)
+            check(t5.t_start == t5_start and t5.running and t5.ar_shadow == 71 and t5_start < t_req,
+                  '%s: TIM5 restarted or changed (start %r, first %r, AR %d)' % (what, t5.t_start, t5_start, t5.ar_shadow))
+            cen1 = rig.meas.read(rig.m, TIM1, 4) & 1         # read back: a reached start is committed
+            cen8 = rig.meas.read(rig.m, TIM8, 4) & 1
+            t1, t8 = rig.meas.tim[TIM1], rig.meas.tim[TIM8]
+            check(cen1 == 1 and cen8 == 1 and t1.t_start is not None and t8.t_start is not None,
+                  '%s: CNTEN TIM1 %d TIM8 %d, starts %r / %r' % (what, cen1, cen8, t1.t_start, t8.t_start))
+            check(t1.t_start > t_req and t1.t_start == t8.t_start,
+                  '%s: TIM1 began at %.12f, TIM8 at %.12f, request %.12f' % (what, t1.t_start, t8.t_start, t_req))
+            q = (t1.t_start - t5_start) / p5
+            check(round(q) >= 1 and abs(q - round(q)) <= 1e-6,
+                  '%s: the start lies %.9f TIM5 periods after TIM5 began, not on an update' % (what, q))
+            tick8 = (t8.psc_shadow + 1) / rig.meas.timer_clock(TIM8)
+            p8 = (t8.ar_shadow + 1) * tick8
+            c8 = (t8.t_start + p8 - t5_start) * rig.meas.pclk1()
+            check(abs(c8 - round(c8)) <= 1e-6, '%s: TIM8 first update %.9f APB1 clocks after TIM5 began' % (what, c8))
+            f = rig.rd(V_FREQ)
+            n = rig.meas.dma[1][2].init
+            k = 128 if f < 10000 else 32 if f < 100000 else 8
+            check(abs(rig.meas.frequency() - f) <= 1e-9 * f, '%s: generator %.9f Hz' % (what, rig.meas.frequency()))
+            t_cc3 = t1.t_start + t1.reg(0x3C) / rig.meas.timer_clock(TIM1)
+            g = rig.meas.generator([t_cc3])[0]
+            arg_c = cmath.phase(rig.meas.gen['c'])
+            span = 2 * math.pi / k
+            u = (t_cc3 - t8.t_start - p8 - 3 / rig.meas.pclk1()) / p8
+            phi = wrap_m24(cmath.phase(g) - arg_c, span)
+            phi_hw = wrap_m24(2 * math.pi * (u - 0.5) / n, span)
+            check(abs(wrap_m24(phi - phi_hw, span)) <= M24_EPS,
+                  '%s: phase at the first CC3 %.12f rad, the sequence gives %.12f' % (what, phi, phi_hw))
+            by_f.setdefault(f, []).append((what, phi))
+        check(not rig.m.st['viol'], 'm24 cpi %d: violations %r' % (cpi, rig.m.st['viol']))
+        rig.watch.check(what='m24 cpi %d' % cpi)
+    check(sorted(by_f) == [60, 100, 120, 1000, 10000, 100000], 'm24: frequencies %r' % sorted(by_f))
+    for f, rows in sorted(by_f.items()):
+        k = 128 if f < 10000 else 32 if f < 100000 else 8
+        ref = rows[0][1]
+        worst = max(abs(wrap_m24(phi - ref, 2 * math.pi / k)) for _, phi in rows)
+        check(len(rows) >= 2 and worst <= M24_EPS, 'm24 %d Hz: %d restarts, phase spread %.3e rad' % (f, len(rows), worst))
+        NOTES.append('m24 %d Hz: %d restarts, phase %.9f rad (mod 2 pi / %d), spread %.1e' % (f, len(rows), ref, k, worst))
+    return True
 
 
 # ---------------------------------------------------------------- profile

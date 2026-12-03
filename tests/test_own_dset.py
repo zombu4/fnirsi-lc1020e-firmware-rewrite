@@ -20,8 +20,8 @@ UsbDevice / UsbHost), imported, not changed, with three additions of this file:
     fn_08014f9c to the command port 0x6001FFFE and the data port 0x60020000 (2A x1 hi, lo, x2 hi,
     lo; 2B y the same; 2C then the pixels row-major in the window), as test_own_control.Panel reads
     them, kept as one bytearray instead of a list of every flush.
-  - Probe: a write hook on the peripheral ranges MMIO (TIM2 / TIM3, TIM6, DAC, GPIOB / GPIOC, TIM1,
-    DMA1 / DMA2, ADC1..ADC3) that logs (address, value), and a code hook at 0x080281D0 (the bl of
+  - Probe: a write hook on the peripheral ranges MMIO (TIM2..TIM5, TIM6, DAC, GPIOB / GPIOC, TIM1,
+    TIM8 (the DAC table timer since revision 18f), DMA1 / DMA2, ADC1..ADC3) that logs (address, value), and a code hook at 0x080281D0 (the bl of
     ctl_loop in the main loop, own/ctl.s header) that ends the emulator slice there (meter_model
     stop_req), so a capture is taken at the start of a main-loop pass: no GUI call is in flight then
     (a capture in the middle of a call finds stack-record chains such as 0x2000049C, fn_080207f4,
@@ -170,22 +170,21 @@ TIMER_TICK_STORE = 0x78                        # fn_08027830 + 0x78: str r0, [r6
 KEY_ONLY = {0x20001190: 'busy halfword (long presses 1, the 0xFF release 0)',
             0x20001192: 'event code (injected events)', 0x20001194: 'event mask (injected events)',
             0x20001196: 'key scan counter'}
-MMIO = ((0x40000000, 0x40000800), (0x40001000, 0x40001400), (0x40007400, 0x40007800),
-        (0x40010C00, 0x40011400), (0x40012C00, 0x40013000), (0x40020000, 0x40020500),
+MMIO = ((0x40000000, 0x40001000), (0x40001000, 0x40001400), (0x40007400, 0x40007800),
+        (0x40010C00, 0x40011400), (0x40012C00, 0x40013000), (0x40013400, 0x40013800), (0x40020000, 0x40020500),
         (0x40020800, 0x40021000), (0x40021800, 0x40021C00))
 BEEP = (0x40000000, 0x40000400)                 # TIM2, fn_08008120
-# TIM1 registers whose written value depends on what the stack held before the call: fn_08007e7c
-# (measure_32.s 334-374, called by fn_08009f10 through fn_08007bdc) passes fn_0800c504 a record at
-# sp + 0x10 of which only halfwords 0, 1, 3, 4 are written; fn_0800c504 (periph_35.s 1107-1113) ors
-# halfwords 2 and 5 into CCEN (+0x20) and 6, 7 into CTRL2 (+0x04). Measured 2026-11-21 (speed 0 ->
-# 1): CTRL2 written 0 after the key path, 0x31920 after the direct change (the stack below the
-# caller differs).
-# The same for TIM3 CTRL1: fn_08009e60 (lcd_31.s 483-545, the backlight) writes only halfwords
+# Registers whose written value depends on what the stack held before the call. TIM1 was one until
+# revision 18e: fn_08007e7c (measure_32.s 334-374) passes fn_0800c504 a record at sp + 0x10 of which
+# only halfwords 0, 1, 3, 4 are written; fn_0800c504 (periph_35.s 1107-1113) ors halfwords 2 and 5
+# into CCEN (+0x20) and 6, 7 into CTRL2 (+0x04). Measured 2026-11-21 (speed 0 -> 1): CTRL2 written 0
+# after the key path, 0x31920 after the direct change. Our own_tim1_setup (own/meas.s) writes all
+# eight halfwords since revision 18e, so TIM1 CCEN and CTRL2 are compared.
+# TIM3 CTRL1: fn_08009e60 (lcd_31.s 483-545, the backlight) writes only halfwords
 # 0, 2, 4, 6 of the record at sp for fn_0800c590, which sets bits 0x800..0x8000 of CTRL1 from its
 # bytes 9..14 (periph_35.s 1195-1206). Measured 2026-11-21 (brightness in the menu): CTRL1 0xE881
 # after the key path, 0x7881 after the direct change. The compare TIM3 + 0x34 stays compared.
-STACK_DEPENDENT = {0x40012C04: 'TIM1 CTRL2 from stack halfwords 6, 7', 0x40012C20: 'TIM1 CCEN from 2, 5',
-                   0x40000400: 'TIM3 CTRL1 bits 11..15 from stack bytes 9..14',
+STACK_DEPENDENT = {0x40000400: 'TIM3 CTRL1 bits 11..15 from stack bytes 9..14',
                    # not state: the DMA flag clear registers INTCLR (write 1 to clear, read 0;
                    # measure_model header, manual 8.5): their last value only says which flag was
                    # cleared last (measured 2026-11-21, frequency 120 -> 100: 0x20000 / 0x200)

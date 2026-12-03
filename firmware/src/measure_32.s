@@ -237,7 +237,11 @@ fn_08007bdc:
 	ldr r4, .L08007e20		@ 0x40012c00
 	movs r1, #1
 	mov r0, r4
+.ifdef OWN
+	bl own_gen_start		@ 0x08007DE4: TIM1 and TIM8 started together at a TIM5 update (own/meas.s, 18f)
+.else
 	bl set_or_clear_bit_0_0800c404
+.endif
 	movs r1, #1
 	mov r0, r4
 	bl fn_0800c418

@@ -28,7 +28,7 @@ these test-side device models:
   - KeyPad: the GPIO input words (PID, +8) of ports A, B, C, E as fn_080094a0 reads them (app_01.s:
     a key reads 0 when pressed, except PB7 = bit 0x200, which reads 1 when pressed); every other pin
     reads 0 (not stated anywhere; no test depends on it).
-  - MeasurePath (tests/measure_model.py): DMA1 / DMA2, ADC1..ADC4, TIM1, TIM6 and the DAC as the
+  - MeasurePath (tests/measure_model.py): DMA1 / DMA2, ADC1..ADC4, TIM1, TIM5, TIM6, TIM8 and the DAC as the
     measurement uses them, with a device under test on the front end (Ctl(source=...); default
     DutSource(): a 1 kohm resistor, supply 4.0 V), so the measurement runs and its results update.
   - Panel (only where a case asks for it): the writes of fn_08009e30 / fn_08014f9c to the command

@@ -154,6 +154,11 @@ PATCHES = [
     (0x080273DE, 18, 'uxth.w / movs.w #0x55 / 2 nop.w / nop (fn_080273de)'),
     (0x08026FCC, 4, 'str.w r0, [sp] (fn_08026f20, 18c critique S1)'),
     (0x0802AB34, 4, 'str.w r0, [sp] (fn_0802aa00, 18c critique S1)'),
+    # revision 18e (B8d) / 18f (B8): DAC_CTRL T1SEL 001 (TIM8 TRGO, 18f; 011 TIM5 in 18e) in
+    # fn_080087d4's block, and TIM1 (with TIM8) started by a TIM5 update instead of by its CNTEN
+    # store in fn_08007bdc
+    (0x080087DA, 2, 'movs r0, #0x08 for movs r0, #0 (fn_080087d4, T1SEL TIM8)'),
+    (0x08007DE4, 4, 'bl own_gen_start for bl set_or_clear_bit_0_0800c404'),
 ]
 # the speed icon pool words (V1.1 address, V1.1 target of our build): pointer words whose target
 # differs by design
@@ -173,7 +178,9 @@ PATCH_BYTES = {0x08009B08: b'(FACT)' + bytes(6), 0x0800D844: b'(FACT)' + bytes(6
                # revision 14: addw T4 (0xF200 | i << 10 | Rn, imm3 << 12 | Rd << 8 | imm8; imm12 0x358 /
                # 0x354 / 0x348 / 0x33C: i 0, imm3 3, Rd r3)
                0x0800D340: struct.pack('<HH', 0xF205, 0x3358), 0x0800D34C: struct.pack('<HH', 0xF205, 0x3354),
-               0x0800D406: struct.pack('<HH', 0xF200, 0x3348), 0x0800D432: struct.pack('<HH', 0xF200, 0x333C)}
+               0x0800D406: struct.pack('<HH', 0xF200, 0x3348), 0x0800D432: struct.pack('<HH', 0xF200, 0x333C),
+               # revision 18f: movs T1 r0, #0x08 (0x2000 | Rd << 8 | imm8)
+               0x080087DA: struct.pack('<H', 0x2008)}
 # revision 18c (B6): mov.w r3, r2 (MOV register T3: 0xEA4F, Rd << 8 | Rm), uxth.w r2, r1 (UXTH T2:
 # 0xFA1F, 0xF000 | Rd << 8 | 0x80 | Rm), movs.w r1, #key (MOV immediate T2, S = 1: 0xF05F, Rd << 8 |
 # imm8), nop.w (0xF3AF, 0x8000), nop (0xBF00)

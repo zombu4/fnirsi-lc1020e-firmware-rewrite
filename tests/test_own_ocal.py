@@ -671,7 +671,10 @@ def o01_compare(name, make_src, freq, seconds, hold=False, inject=False):
 
 @case
 def o01a_r1k_1khz_and_hold():
-    return o01_compare('R 1 kohm 1 kHz', lambda: IndexSource('R', 1000.0, noise_lsb=2.0), 1000, 5.0, hold=True)
+    # 10 s instead of 5 (2026-12-03): with revision 18f's start timing 6 of the 9 windows of 5 s differed from the
+    # build without ocal.s by one acquisition at a 10-ms tick (not compared by o01's rule), 3 compared, all equal;
+    # the longer run gives the 4 equal-input windows o01 requires, the rule unchanged
+    return o01_compare('R 1 kohm 1 kHz', lambda: IndexSource('R', 1000.0, noise_lsb=2.0), 1000, 10.0, hold=True)
 
 
 @case

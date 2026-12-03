@@ -150,6 +150,13 @@ own_dma_rearm:
 @   start-up put the pair on the conversion end, and the entry jitter of the interrupt (the
 @   instruction it waits for) split it in 54 of 1269 acquisitions in 2 s (L 10 mH, 10 kHz,
 @   theta 11.25 deg low each; test_own_measure m02 failed when one of them entered a window).
+@   Revision 18e (B8d): TIM1 is now started by the first update of the table's timer TIM5
+@   (meas.s own_gen_start), so the interrupt's place in the TIM1 period is set by hardware and is
+@   the same at every start; the pair still waits in tq_pair, because the interrupt's entry and
+@   the handler's instructions take varying time. Revision 18f (B8): the table's timer is TIM8,
+@   started on the same clock as TIM1 at an update of the free-running TIM5 (meas.s
+@   own_gen_start), so the interrupt (DMA2 channel 3, one item per TIM8 update) keeps one place
+@   in the TIM1 period at every start.
 @   TIM1 keeps running: stopping it was tried and made the first sample of an acquisition early
 @   when a conversion was in flight, a non-uniform buffer (m02 at 100 kHz |Z| 5.33e-3 off,
 @   bound 1.64e-3, 2026-11-22). Then DMA2 ch5 as before (ADC3: only its peak-to-peak value is
@@ -207,7 +214,11 @@ own_dma_enable:
 @   not proven, MO_G + 1 more, so own_measure (meas.s step 1, G - G_exp > 0) does not use this
 @   acquisition and re-arms; MO_G is changed only inside the DMA2 channel 3 interrupt, as by
 @   own_dma_rearm. TIM1 not counting (CTRL1 CNTEN 0): no match, no conversion: the pair at
-@   once (interrupts are masked, so nothing starts TIM1 before the stores).
+@   once. Since revision 18e TIM5's TRGO can start TIM1 in hardware (trigger mode) also with
+@   interrupts masked; this path is not reached while that start is pending, because the DMA2
+@   channel 3 transfer-complete interrupt that calls tq_pair comes only at the table timer's
+@   update n - 1 (n >= 36). Since revision 18f that timer is TIM8, which counts only from the
+@   instant TIM1 starts (meas.s own_gen_start), so TIM1 counts whenever that interrupt comes.
 @   The first version (tq_open before the CHCFG reads, tq_close called after the stores) had 16
 @   instructions between the window read and the flag read, 80 emulated ticks: at 100 kHz every
 @   pair saw the next match and was marked, no acquisition was used (diagnostic, 2026-11-24).

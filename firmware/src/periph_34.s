@@ -1275,7 +1275,11 @@ fn_080087d4:
 	push	{r0, r1, r2, r3, r4, lr}
 	movs	r0, #4
 	str	r0, [sp, #0]
+.ifdef OWN
+	movs	r0, #0x08		@ 0x080087DA: T1SEL 001 = TIM8 TRGO (own/meas.s own_dac_setup, 18f)
+.else
 	movs	r0, #0
+.endif
 	str	r0, [sp, #4]
 	movs	r0, #2
 	str	r0, [sp, #0xc]

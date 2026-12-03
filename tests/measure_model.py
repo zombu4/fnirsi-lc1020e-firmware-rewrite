@@ -24,7 +24,12 @@ What the application sets up (read from the code and from the registers after th
     TRGO, DMA1EN) fed by DMA2 ch3 (0x40020430) from the sine table 0x20005120 (n = 180 halfwords
     below 100 kHz, else 36) to DAC_DR12CH1 0x40007408, circular, memory to peripheral, TXCIE
     (CHCFG 0x25B3); TIM6 (0x40001000) PSC 0, AR = 72000000 / f / n - 1, MMSEL update (CTRL2 0x20):
-    the DAC plays the table once per period 1 / f. IRQ 58 (DMA2 channel 3, manual vector table)
+    the DAC plays the table once per period 1 / f. Our build since revision 18f (own/meas.s
+    own_metro_setup, own_dac_setup, own_gen_start): TIM5 (0x40000C00) a metronome, PSC 0, AR 71, MMSEL
+    010, counting from start-up stage 10 on; T1SEL 001 = TIM8 TRGO (DAC_CTRL 0x100F), TIM8 (0x40013400)
+    PSC 0, AR = 144000000 / f / n - 1, MMSEL 010, left stopped at every restart; own_gen_start sets TIM1
+    MMSEL 001, TIM8 SMCTRL 0x0006 (trigger mode on ITR0 = TIM1) and TIM1 SMCTRL 0x0086 (MSMD, trigger
+    mode on ITR0 = TIM5): the next TIM5 update starts TIM1, and TIM8 with it. IRQ 58 (DMA2 channel 3, manual vector table)
     enabled by fn_0800ad68; its handler fn_080085d0 clears TXCF3 (0x200 to DMA2 INTCLR) and, when the
     byte 0x200011C4 is set, clears it, writes TXNUM 0x80 to the three ADC channels and enables them:
     each acquisition starts at the end of a DAC period.
@@ -34,8 +39,8 @@ What the application sets up (read from the code and from the registers after th
     peak-to-peak above 250 steps the auto range down), FFT of both buffers,
     Z = R[0x200011C8] * G[0x200011C6] / G[0x200011C5] * |ADC1| / |ADC2| (R = 100, 1000, 10000,
     100000 ohm at 0x0802AEEC, G = 1..128 at 0x0802AEE4), theta = phase(ADC1) - phase(ADC2).
-  Clocks (RCC_CFG 0x08C5250A after the start-up): APB2 /2, APB1 /4 of 144 MHz, so the TIM1 clock is
-  144 MHz and the TIM6 clock 72 MHz (manual 6.2 Clock control unit: "If the APB prescaler is 1
+  Clocks (RCC_CFG 0x08C5250A after the start-up): APB2 /2, APB1 /4 of 144 MHz, so the TIM1 / TIM8 clock
+  is 144 MHz and the TIM5 / TIM6 clock 72 MHz (manual 6.2 Clock control unit: "If the APB prescaler is 1
   ... Otherwise, ... twice the frequency"); RCC_CFG2 0x3C01: ADCHPRES 1 = HCLK / 2 = 72 MHz with
   ADC_CTRL3.CKMOD 0 (AHB).
 
@@ -89,9 +94,28 @@ Model (each rule with its source):
   by writing 0 (written 1 keeps them). 12-bit right aligned only; scan, sequence length > 1, the
   dual modes (CTRL1 DUSEL), injected channels and ADC interrupts are not modelled (violation).
   ADC clock: CKMOD 0 = HCLK / ADCHPRES, CKMOD 1 = PLL / ADCPLLPRES (RCC_CFG2, manual 6.3.13).
-  TIM1 / TIM6 (manual 11, 13): CTRL1, CTRL2, DINTEN, STS, EVTGEN, CCMOD1 / 2, CCEN, CNT, PSC, AR
-  (reset 0xFFFF), CCDAT1..4, BKDT; up-counting edge-aligned only (DIR, CAMSEL, ONEPM, SMCTRL, any
-  DINTEN bit: violation). The counter runs while CNTEN is set and the clock is on, at the timer
+  TIM1 / TIM5 / TIM6 / TIM8 (manual 11, 12, 13): CTRL1, CTRL2, DINTEN, STS, EVTGEN, CCMOD1 / 2, CCEN,
+  CNT, PSC, AR (reset 0xFFFF), CCDAT1..4, BKDT, REPCNT (TIM1 / TIM8: only 0, an update at every
+  overflow, 11.3.3; else violation); up-counting edge-aligned only (DIR, CAMSEL, ONEPM, any DINTEN
+  bit: violation). SMCTRL: TIM1 0, 0x0006 or 0x0086 (TSEL 000 = ITR0 = TIM5, manual table 11-3;
+  SMSEL 110 trigger mode; bit 7 MSMD), TIM8 0 or 0x0006 (TSEL 000 = ITR0 = TIM1 for TIM8, table
+  11-3); anything else, or SMCTRL of TIM5 / TIM6 other than 0: violation. Trigger mode (11.4.4:
+  "When a rising edge occurs on the trigger input (TRGI), the counter is started but not reset"):
+  a stopped TIM1 armed on TIM5 starts counting (CNTEN reads 1 from then on) at the first TRGO pulse
+  of TIM5 after the arming: an EVTGEN.UDGN of TIM5 with MMSEL 000 or 010 (11.4.3 / 12.4.3), the
+  CNTEN set of TIM5 with MMSEL 001, or an update of a counting TIM5 with MMSEL 010. A stopped TIM8
+  armed on TIM1 starts at a rising edge of TIM1's TRGO: an EVTGEN.UDGN of TIM1 with MMSEL 000 or
+  010, or, with TIM1 MMSEL 001 (TRGO = the counter enable, 11.4.3), the instant TIM1 begins to
+  count: by a CNTEN store, or by its own trigger with MSMD set (11.4.4 MSMD: "Events on the trigger
+  input (TRGI) are delayed to allow a perfect synchronization between the current timer (via TRGO)
+  and its slaves"; 12.3.14 "Start 2 timers synchronously": both start together). TIM1 started by
+  its trigger with MMSEL 001 and MSMD 0 while TIM8 is armed ("there is a delay on TRGO except if
+  the master/slave mode is selected", 11.4.3, of a length the manual does not give), or TIM8 armed
+  while TIM1 MMSEL is neither 000 nor 001: violation. Later pulses change nothing. The manual gives
+  no delay from a TRGO pulse to the slave's first count; the model uses none (the slave counts from
+  the instant of the pulse; with MSMD TIM1 and TIM8 from the same instant). A write to a timer's
+  CTRL1, EVTGEN, CNT, PSC or AR while its start is pending: violation; the TITF flag reads 0 (not
+  modelled). Timer.t_start keeps the time the counter last began to count (tests). The counter runs while CNTEN is set and the clock is on, at the timer
   clock / (PSC + 1); an update at the AR -> 0 wrap, CC3 when the counter reaches CCDAT3 (CC3 an
   output, CCMOD2 bits 1:0 = 00); EVTGEN.UDGN clears the counter and the prescaler, loads PSC and AR
   and gives a TRGO pulse for MMSEL 000 and 010 (11.4.3); AR is loaded at once with ARPEN 0, a PSC
@@ -101,13 +125,15 @@ Model (each rule with its source):
   the counter is enabled is not modelled (the application enables every clock first,
   fn_08008504).
   DAC channel 1 (manual 10): CTRL, SOTTR, DR12CH1 / DL12CH1 / DR8CH1 set the data hold register,
-  DATO1 (+0x2C) read only; a TRGO of the T1SEL timer (TIM6 only; others: violation) with CH1EN and
+  DATO1 (+0x2C) read only; a TRGO of the T1SEL timer (TIM6, TIM8 or TIM5; others: violation) with CH1EN and
   T1EN moves the hold register to DATO1 after 3 APB1 clocks (10.3.4) and, with DMA1EN, requests
   the next item from the DMA (10.3.7). Noise / triangle (W1EN) and the DAC2: violation.
-  RCC: APB2PRST (+0x0C) TIM1RST, APB1PRST (+0x10) TIM6RST / DACRST, AHBPRST (+0x28) ADC1..4RST
+  RCC: APB2PRST (+0x0C) TIM1RST / TIM8RST (bit 13), APB1PRST (+0x10) TIM5RST / TIM6RST / DACRST, AHBPRST
+  (+0x28) ADC1..4RST
   (bits 12..15) reset the peripheral to its reset values; the registers keep their values as
   written. Clock enables: RCC_AHBPCLKEN DMA1 / DMA2 (bits 0, 1) and ADC1..4 (12..15),
-  RCC_APB2PCLKEN TIM1 (11), RCC_APB1PCLKEN TIM6 (4) and DAC (29): a peripheral without its clock
+  RCC_APB2PCLKEN TIM1 (11), TIM8 (13), RCC_APB1PCLKEN TIM5 (3), TIM6 (4) and DAC (29): a peripheral without
+  its clock
   does not run (its registers still read and write).
   Time: every register access first brings the model to the emulated time of the access
   (Meter.now(), exact per instruction), so a flag reads as on the hardware; DMA writes into SRAM are
@@ -125,7 +151,7 @@ test_own_ocal.py IndexSource). DutSource is the device under test
 model; MeasurePath.generator(times) gives the generator voltage as the analytic signal g(t)
 (volts, v(t) = Re g(t)): the fundamental of the DAC output as DMA2 ch3 plays it (bin 1 of the
 table taken when the channel is enabled, the zero-order hold's sinc(pi / n) and half-step delay,
-the 3 APB1 clock transfer delay), at the frequency TIM6 rate / n.
+the 3 APB1 clock transfer delay), at the frequency of the T1SEL timer's updates / n.
 """
 import cmath
 import math
@@ -133,7 +159,8 @@ import struct
 
 DMA1, DMA2 = 0x40020000, 0x40020400
 ADC_BASES = (0x40020800, 0x40020C00, 0x40021800, 0x40021C00)
-TIM1, TIM6 = 0x40012C00, 0x40001000
+TIM1, TIM5, TIM6, TIM8 = 0x40012C00, 0x40000C00, 0x40001000, 0x40013400
+APB2_TIMERS = (TIM1, TIM8)                     # TIM1 / TIM8 clock from APB2 (manual figure 6-2)
 DAC = 0x40007400
 RCC_CFG, RCC_APB2PRST, RCC_APB1PRST, RCC_AHBEN, RCC_APB2EN, RCC_APB1EN, RCC_AHBPRST, RCC_CFG2 = (
     0x40021004, 0x4002100C, 0x40021010, 0x40021014, 0x40021018, 0x4002101C, 0x40021028, 0x4002102C)
@@ -199,7 +226,9 @@ class Channel:
 
 
 class Timer:
-    """TIM1 (advanced) or TIM6 (basic): the counter as a time grid."""
+    """TIM1 / TIM8 (advanced), TIM5 (general-purpose, used as a basic timer) or TIM6 (basic): the counter
+    as a time grid. trig_at: a slave in trigger mode whose starting edge is known (TIM1: TIM5's next
+    TRGO pulse; TIM8: TIM1's pending start): its start time."""
 
     def __init__(self, base, name):
         self.base, self.name = base, name
@@ -214,18 +243,21 @@ class Timer:
         self.cnt_anchor = 0
         self.sts = 0
         self.t_flags = 0.0           # flags (UDITF, CC3ITF) count events after this time
+        self.t_start = None          # the time the counter last began to count
+        self.trig_at = None          # trigger mode: the start time, not reached yet (TIM1, TIM8)
 
     def reg(self, off):
         return self.r.get(off, 0)
 
 
 class MeasurePath:
-    """DMA1 / DMA2, ADC1..4, TIM1, TIM6, DAC channel 1 (module docstring) with a signal source."""
+    """DMA1 / DMA2, ADC1..4, TIM1, TIM5, TIM6, TIM8, DAC channel 1 (module docstring) with a signal source."""
 
     def __init__(self, source):
         self.source = source
         self.ranges = [(DMA1, DMA1 + 0x400), (DMA2, DMA2 + 0x400)] + [(b, b + 0x400) for b in ADC_BASES] + [
-            (TIM1, TIM1 + 0x400), (TIM6, TIM6 + 0x400), (DAC, DAC + 0x400),
+            (TIM1, TIM1 + 0x400), (TIM5, TIM5 + 0x400), (TIM6, TIM6 + 0x400), (TIM8, TIM8 + 0x400),
+            (DAC, DAC + 0x400),
             (RCC_APB2PRST, RCC_APB2PRST + 8), (RCC_AHBPRST, RCC_AHBPRST + 4)]
         self.log = []
         self.m = None
@@ -237,7 +269,8 @@ class MeasurePath:
         self.dma = [[Channel(c, x) for x in range(1, 9)] for c in range(2)]
         self.flags = [0, 0]
         self.adc = [self._adc_reset() for _ in range(4)]
-        self.tim = {TIM1: Timer(TIM1, 'TIM1'), TIM6: Timer(TIM6, 'TIM6')}
+        self.tim = {TIM1: Timer(TIM1, 'TIM1'), TIM5: Timer(TIM5, 'TIM5'), TIM6: Timer(TIM6, 'TIM6'),
+                    TIM8: Timer(TIM8, 'TIM8')}
         self.dac = self._dac_reset()
         self.rst = {RCC_APB2PRST: 0, RCC_APB1PRST: 0, RCC_AHBPRST: 0}
         self.t_sync = m.now()
@@ -266,7 +299,7 @@ class MeasurePath:
 
     def timer_clock(self, base):
         cfg = self._regs().get(RCC_CFG, 0)
-        code = (cfg >> 11) & 7 if base == TIM1 else (cfg >> 8) & 7
+        code = (cfg >> 11) & 7 if base in APB2_TIMERS else (cfg >> 8) & 7
         d = _apb_div(code)
         return self.hclk() / d * (1 if d == 1 else 2)
 
@@ -294,6 +327,10 @@ class MeasurePath:
             return bool(r.get(RCC_AHBEN, 0) & ADC_RSTEN[int(what[3]) - 1])
         if what == TIM1:
             return bool(r.get(RCC_APB2EN, 0) & (1 << 11))
+        if what == TIM8:
+            return bool(r.get(RCC_APB2EN, 0) & (1 << 13))
+        if what == TIM5:
+            return bool(r.get(RCC_APB1EN, 0) & (1 << 3))
         if what == TIM6:
             return bool(r.get(RCC_APB1EN, 0) & (1 << 4))
         if what == 'dac':
@@ -305,10 +342,10 @@ class MeasurePath:
         return (t.psc_shadow + 1) / self.timer_clock(t.base)
 
     def _tim_counting(self, t):
-        return t.running and self.clock_on(t.base)
+        return (t.running or t.trig_at is not None) and self.clock_on(t.base)
 
     def _tim_cnt(self, t, now):
-        if not self._tim_counting(t):
+        if not self._tim_counting(t) or now < t.t_anchor:
             return t.cnt_anchor
         n = int(math.floor((now - t.t_anchor) / self._tick(t) + 1e-9))
         if t.cnt_anchor > t.ar_shadow:              # above a new AR: up to 0xFFFF, then from 0
@@ -341,6 +378,100 @@ class MeasurePath:
         t.cnt_anchor = self._tim_cnt(t, now)
         t.t_anchor = now
 
+    def _tim_commit(self, t, now):
+        """A pending trigger-mode start that has been reached becomes a plain running counter."""
+        if t.trig_at is not None and t.trig_at <= now:
+            t.running = True
+            t.r[0x00] = t.reg(0x00) | 1
+            t.t_start = t.trig_at
+            t.trig_at = None
+
+    def _slave_armed(self, s):
+        """Trigger mode (SMSEL 110) on ITR0 (TSEL 000: TIM5 for TIM1, TIM1 for TIM8) with the clock on."""
+        sm = s.reg(0x08)
+        return sm & 7 == 6 and (sm >> 4) & 7 == 0 and self.clock_on(s.base)
+
+    @staticmethod
+    def _tim_begin(t, when):
+        """The counter t begins to count at time when (a trigger-mode start)."""
+        t.running = True
+        t.r[0x00] = t.reg(0x00) | 1
+        t.t_anchor = when
+        t.t_start = when
+        t.trig_at = None
+
+    def _tim8_chain(self):
+        """TIM8 armed on TIM1's enable (TIM1 MMSEL 001), else None; a violation for an armed TIM8 whose
+        master TIM1 has an MMSEL the model does not follow (not 000 / 001)."""
+        e, s = self.tim[TIM8], self.tim[TIM1]
+        if e.running or not self._slave_armed(e):
+            return None
+        mms = (s.reg(0x04) >> 4) & 7
+        if mms not in (0, 1):
+            self.m.violation('TIM8 armed on TIM1 with TIM1 MMSEL %d: not modelled' % mms)
+            return None
+        return e if mms == 1 else None
+
+    def _tim1_enable_rise(self, now, by_trigger):
+        """TIM1's counter enable rises at time now (a CNTEN store, or its trigger-mode start): with MMSEL
+        001 that is a rising TRGO edge for TIM8 (manual 11.4.3); after a trigger start only with MSMD,
+        which delays TIM1's own start to keep it in step with its slaves (11.4.4, 12.3.14)."""
+        e = self._tim8_chain()
+        if e is None:
+            return
+        if by_trigger and not self.tim[TIM1].reg(0x08) & 0x80:
+            self.m.violation('TIM1 started by its trigger with MMSEL 001 and MSMD 0 while TIM8 waits: '
+                             'the delay on TRGO is not given (manual 11.4.3)')
+            return
+        self._tim_begin(e, now)
+
+    def _tim1_trgo_pulse(self, now):
+        """A TRGO pulse of TIM1 (EVTGEN.UDGN with MMSEL 000 / 010): an armed, stopped TIM8 starts."""
+        e = self.tim[TIM8]
+        self._tim_commit(e, now)
+        if not e.running and self._slave_armed(e):
+            self._tim_begin(e, now)
+
+    def _slave_pulse(self, now):
+        """A TRGO pulse of TIM5 at time now: an armed, stopped TIM1 starts counting from it (and TIM8
+        with it, _tim1_enable_rise)."""
+        s = self.tim[TIM1]
+        self._tim_commit(s, now)
+        self._tim_commit(self.tim[TIM8], now)
+        if s.running or not self._slave_armed(s):
+            return
+        self._tim_begin(s, now)
+        self._tim1_enable_rise(now, True)
+
+    def _slave_update(self, now):
+        """The pending starts: TIM1 at the first update of a counting TIM5 (MMSEL 010) after now, if
+        armed; TIM8 at the same instant, if armed on TIM1's enable (_tim1_enable_rise's rule)."""
+        s, e = self.tim[TIM1], self.tim[TIM8]
+        self._tim_commit(s, now)
+        self._tim_commit(e, now)
+        if not s.running:
+            s.trig_at = None
+            if self._slave_armed(s):
+                g = self._trgo_grid(self.tim[TIM5])
+                if g is not None:
+                    t0, period = g
+                    k = 0 if now < t0 else int(math.floor((now - t0) / period)) + 1
+                    while t0 + k * period <= now:
+                        k += 1
+                    s.trig_at = t0 + k * period
+                    s.t_anchor = s.trig_at
+        if e.running:
+            return
+        e.trig_at = None
+        if self._tim8_chain() is None or s.trig_at is None:     # the chain first: its MMSEL check
+            return
+        if not s.reg(0x08) & 0x80:
+            self.m.violation('TIM1 armed with MMSEL 001 and MSMD 0 while TIM8 waits: the delay on TRGO is '
+                             'not given (manual 11.4.3)')
+            return
+        e.trig_at = s.trig_at
+        e.t_anchor = e.trig_at
+
     def _trgo_grid(self, t):
         mms = (t.reg(0x04) >> 4) & 7
         return self._tim_grid(t, 'update') if mms == 2 else None
@@ -351,6 +482,10 @@ class MeasurePath:
         w = off & ~3
         now = m.now()
         new = _merge(t.reg(w), a, size, value) & 0xFFFF
+        self._tim_commit(t, now)
+        if t.trig_at is not None and w in (0x00, 0x14, 0x24, 0x28, 0x2C):
+            m.violation('%s +0x%X written while its trigger-mode start is pending: not modelled' % (t.name, w))
+            return
         if w == 0x14:                      # EVTGEN
             if new & 1:
                 self._tim_reanchor(t, now)
@@ -359,8 +494,12 @@ class MeasurePath:
                 t.ar_shadow = t.reg(0x2C)
                 t.sts |= 1
                 mms = (t.reg(0x04) >> 4) & 7
-                if base == TIM6 and mms in (0, 2):
+                if base == self._dac_master() and mms in (0, 2):
                     self._dac_trigger_once(now)
+                if base == TIM5 and mms in (0, 2):
+                    self._slave_pulse(now)
+                if base == TIM1 and mms in (0, 2):
+                    self._tim1_trgo_pulse(now)
             if new & ~1:
                 m.violation('%s EVTGEN 0x%04X: only UDGN is modelled' % (t.name, new))
             return
@@ -373,8 +512,18 @@ class MeasurePath:
             t.cnt_anchor = new
             t.t_anchor = now
             return
-        if w == 0x08 and new:
+        if w == 0x08:
+            if new in {TIM1: (0, 0x06, 0x86), TIM8: (0, 0x06)}.get(base, (0,)):
+                t.r[w] = new
+                return
             m.violation('%s SMCTRL 0x%04X: slave mode not modelled' % (t.name, new))
+            return
+        if w == 0x30 and base in APB2_TIMERS:
+            if new & 0xFF:
+                m.violation('%s REPCNT %d: an update only every REPCNT + 1 overflows, not modelled'
+                            % (t.name, new & 0xFF))
+                return
+            t.r[w] = new
             return
         if w == 0x0C and new:
             m.violation('%s DINTEN 0x%04X: timer interrupts / DMA not modelled' % (t.name, new))
@@ -389,6 +538,11 @@ class MeasurePath:
             if new & 1 and not was:
                 t.running = True
                 t.t_anchor = now
+                t.t_start = now
+                if base == TIM5 and (t.reg(0x04) >> 4) & 7 == 1:
+                    self._slave_pulse(now)
+                if base == TIM1 and (t.reg(0x04) >> 4) & 7 == 1:
+                    self._tim1_enable_rise(now, False)
             elif was and not new & 1:
                 t.cnt_anchor = self._tim_cnt(t, now)
                 t.running = False
@@ -415,6 +569,7 @@ class MeasurePath:
         t = self.tim[base]
         w = (a - base) & ~3
         now = self.m.now()
+        self._tim_commit(t, now)
         if w == 0x24:
             v = self._tim_cnt(t, now)
         elif w == 0x10:
@@ -603,7 +758,7 @@ class MeasurePath:
 
     # ------------------------------------------------------------------ DAC
     def _dac_trigger_once(self, now):
-        """One TRGO of TIM6 at time now (UDGN): DATO <- hold register, then a DMA request."""
+        """One TRGO of the T1SEL timer at time now (UDGN): DATO <- hold register, then a DMA request."""
         d = self.dac
         if not self._dac_ready():
             return
@@ -611,9 +766,13 @@ class MeasurePath:
         self._serve(1, 3, now + 3 / self.pclk1(), 0.0, 0, 0)
         self.gen = None
 
+    def _dac_master(self):
+        """The timer of DAC_CTRL T1SEL (000 TIM6, 001 TIM8, 011 TIM5; manual table 10-2), else None."""
+        return {0: TIM6, 1: TIM8, 3: TIM5}.get((self.dac['ctrl'] >> 3) & 7)
+
     def _dac_ready(self):
         c = self.dac['ctrl']
-        return bool(c & 1) and bool(c & 4) and (c >> 3) & 7 == 0 and self.clock_on('dac')
+        return bool(c & 1) and bool(c & 4) and self._dac_master() is not None and self.clock_on('dac')
 
     def _dac_grid(self):
         c = self._grid_cache()
@@ -625,7 +784,7 @@ class MeasurePath:
     def _dac_grid_calc(self):
         if not self._dac_ready():
             return None
-        g = self._trgo_grid(self.tim[TIM6])
+        g = self._trgo_grid(self.tim[self._dac_master()])
         if g is None:
             return None
         return g[0] + 3 / self.pclk1(), g[1]
@@ -638,7 +797,7 @@ class MeasurePath:
             if new & 0x0FC0 or new & 0xFFFF0000:
                 m.violation('DAC_CTRL 0x%08X: waves / DAC2 not modelled' % new)
                 return
-            if (new >> 3) & 7 not in (0, 7) and new & 4:
+            if (new >> 3) & 7 not in (0, 1, 3, 7) and new & 4:
                 m.violation('DAC trigger T1SEL %d not modelled' % ((new >> 3) & 7))
                 return
             d['ctrl'] = new
@@ -1048,8 +1207,14 @@ class MeasurePath:
         rise = new & ~self.rst[w]
         self.rst[w] = new
         now = self.m.now()
+        for t in self.tim.values():                 # a start reached before the reset stays reached
+            self._tim_commit(t, now)
         if w == RCC_APB2PRST and rise & (1 << 11):
             self.tim[TIM1].reset()
+        if w == RCC_APB2PRST and rise & (1 << 13):
+            self.tim[TIM8].reset()
+        if w == RCC_APB1PRST and rise & (1 << 3):
+            self.tim[TIM5].reset()
         if w == RCC_APB1PRST and rise & (1 << 4):
             self.tim[TIM6].reset()
         if w == RCC_APB1PRST and rise & (1 << 29):
@@ -1060,6 +1225,7 @@ class MeasurePath:
                 if rise & ADC_RSTEN[i]:
                     self.adc[i] = self._adc_reset()
                     self._drop_request('adc%d' % (i + 1))
+        self._slave_update(now)
         self.gen = None
         self.t_sync = max(self.t_sync, now)
 
@@ -1075,8 +1241,12 @@ class MeasurePath:
                 return self._adc_read(i, a, size)
         if TIM1 <= a < TIM1 + 0x400:
             return self._tim_read(TIM1, a, size)
+        if TIM5 <= a < TIM5 + 0x400:
+            return self._tim_read(TIM5, a, size)
         if TIM6 <= a < TIM6 + 0x400:
             return self._tim_read(TIM6, a, size)
+        if TIM8 <= a < TIM8 + 0x400:
+            return self._tim_read(TIM8, a, size)
         if DAC <= a < DAC + 0x400:
             return self._dac_read(a, size)
         return self.rst[a & ~3] >> 8 * (a & 3)
@@ -1094,9 +1264,18 @@ class MeasurePath:
             self._dma_write(1, a, size, value)
         elif TIM1 <= a < TIM1 + 0x400:
             self._tim_write(TIM1, a, size, value)
+            self._slave_update(m.now())
+            self.gen = None
+        elif TIM5 <= a < TIM5 + 0x400:
+            self._tim_write(TIM5, a, size, value)
+            self._slave_update(m.now())
             self.gen = None
         elif TIM6 <= a < TIM6 + 0x400:
             self._tim_write(TIM6, a, size, value)
+            self.gen = None
+        elif TIM8 <= a < TIM8 + 0x400:
+            self._tim_write(TIM8, a, size, value)
+            self._slave_update(m.now())
             self.gen = None
         elif DAC <= a < DAC + 0x400:
             self._dac_write(a, size, value)

@@ -346,6 +346,29 @@
                                                 @ reserved bits 0 (their reset value)
         .equ    TQ_POLLS,       0x8000          @ CNT reads of tq_pair before it gives up
 
+@ Revision 18f (B8): the generator timers. TIM5 (0x40000C00, general-purpose, APB1, manual 12)
+@ is a metronome: set up once per program start (meas.s own_metro_setup, from boot.s
+@ own_stg_87d4), PSC 0, AR 71 (72 ticks of the 72 MHz APB1 timer clock = 1 us = 144 HCLK, a
+@ whole number of 36 MHz APB1 clocks), CTRL2 MMSEL 010 (TRGO = update, manual 12.4.3), counting
+@ from then on and never written again. TIM8 (0x40013400, advanced, the TIM1/8 clock 144 MHz,
+@ manual figure 6-2) paces the DAC table (DAC_CTRL T1SEL 001 = TIM8 TRGO, manual table 10-2;
+@ MMSEL 010). meas.s own_gen_start: TIM1 CTRL2 MMSEL 001 (TRGO = CNTEN, manual 11.4.3), TIM8
+@ SMCTRL TSEL 000 (ITR0 = TIM1 for TIM8, manual table 11-3) SMSEL 110 (trigger mode: "When a
+@ rising edge occurs on the trigger input (TRGI), the counter is started but not reset", 11.4.4),
+@ TIM1 SMCTRL MSMD | TSEL 000 (ITR0 = TIM5 for TIM1) | SMSEL 110: the next TIM5 update starts
+@ TIM1, and TIM1's enable starts TIM8 on the same clock (MSMD: "Events on the trigger input
+@ (TRGI) are delayed to allow a perfect synchronization between the current timer (via TRGO)
+@ and its slaves", 11.4.4; the example "Start 2 timers synchronously", 12.3.14).
+        .equ    TIM5_BASE,      0x40000C00
+        .equ    TIM8_BASE,      0x40013400
+        .equ    TIM_CTRL2,      0x04
+        .equ    TIM_SMCTRL,     0x08
+        .equ    TIM_MMS_EN,     0x0010          @ CTRL2 MMSEL 001: TRGO = the counter enable
+        .equ    TIM_MMS_UPD,    0x0020          @ CTRL2 MMSEL 010: TRGO = the update event
+        .equ    TIM5_METRO_AR,  71              @ TIM5 AR: 72 ticks of 72 MHz, one TRGO per 1 us
+        .equ    TIM1_SM_GEN,    0x0086          @ TIM1 SMCTRL: MSMD, TSEL 000 (ITR0 = TIM5), SMSEL 110
+        .equ    TIM8_SM_TIM1,   0x0006          @ TIM8 SMCTRL: TSEL 000 (ITR0 = TIM1), SMSEL 110
+
 @ ============================================================================
 @ Flash layout
 @ ============================================================================

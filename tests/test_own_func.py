@@ -41,7 +41,7 @@ from test_own_measure import (own_rig, VRig, TDut, mo, tap, settings_item, wait_
                               V_FREQ, V_LEVEL, V_BIAS, V_RANGE, V_SPEED, V_CIRCUIT, V_SCREEN, V_HOLD,
                               V_CAL_RUN, KEY_OK, KEY_HOLD, MAIN_LOOP, u32f, f2u)
 from test_own_control import check, S_OK  # noqa: E402
-from measure_model import DutSource, TIM1, TIM6  # noqa: E402
+from measure_model import DutSource, TIM1, TIM8  # noqa: E402
 
 CASES = []
 NOTES = []
@@ -778,8 +778,8 @@ def f28_tolerance():
 
 @case
 def f29_sixty_hertz():
-    """F60 list (S2.12): LCR_SET frequency index 5 sets 60 Hz; TIM1 AR 18749, TIM6 AR 7999 and 150 DAC
-    entries, the generator at 60 Hz; every calibration pointer lookup at 60 Hz asks for 100 Hz; the
+    """F60 list (S2.12): LCR_SET frequency index 5 sets 60 Hz; TIM1 AR 18749, TIM8 AR 15999 (the table
+    timer since revision 18f: 144e6 / 60 / 150 - 1 at the 144 MHz TIM1/8 clock) and 150 DAC entries, the generator at 60 Hz; every calibration pointer lookup at 60 Hz asks for 100 Hz; the
     LCR_TABLES frequency list has 6 entries, index 5 = 60 "60Hz"; MEASURE reports 60 Hz and the marker
     (no accuracy column); at speed 2 every window holds at least 3 acquisitions; fn_0800a030 returns
     110,000,000 for 60 / 100 / 120 / 1000, 11,000,000 for 10 kHz, 1,100,000 for 100 kHz (V1.1 returns
@@ -796,8 +796,8 @@ def f29_sixty_hertz():
     t0 = rig.m.now()
     rig.run(2.0)
     check(rig.meas.tim[TIM1].reg(0x2C) == 18749, 'TIM1 AR %d' % rig.meas.tim[TIM1].reg(0x2C))
-    check(rig.meas.tim[TIM6].reg(0x2C) == 7999 and rig.meas.dma[1][2].init == 150, 'TIM6 AR %d, DAC table %d'
-          % (rig.meas.tim[TIM6].reg(0x2C), rig.meas.dma[1][2].init))
+    check(rig.meas.tim[TIM8].reg(0x2C) == 15999 and rig.meas.dma[1][2].init == 150, 'TIM8 AR %d, DAC table %d'
+          % (rig.meas.tim[TIM8].reg(0x2C), rig.meas.dma[1][2].init))
     check(abs(rig.meas.frequency() - 60.0) <= 6e-8, 'generator %.9f Hz' % rig.meas.frequency())
     at60 = [x for x in lut if x[0] > t0]
     check(at60 and all(r0 == 100 for _, r0, _, _ in at60), 'calibration lookups at 60 Hz %r' % at60[:4])
