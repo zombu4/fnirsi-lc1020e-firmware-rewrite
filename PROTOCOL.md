@@ -432,7 +432,7 @@ mode (section 7.5).
 | 62 | u8 | speed |
 | 63 | u8 | circuit mode |
 | 64 | u8 | markers (capability bit 24): bit 0 the main value, bit 1 the secondary value lies outside the manual's accuracy table for the frequency (the meter shows the digits in amber); 60 Hz has no table column (always marked); theta, D and Q are never marked |
-| 65 | u8 | OCAL flags (capability bit 26): bit 0 the gain correction of the own calibration area applied to this result, bit 1 a GAIN section calibrates this frequency but not this range / gain cell, bit 2 OCAL_LOCK holds the codes, bit 3 OF_RETAKE (section 16.2); capability bit 29: bit 4 the amplitude correction of section id 6 applied, bit 5 id 6 covers this frequency but not this reading (bias, excluded range, a gain code without its table, or an amplitude outside the code's extent: zeta nu with the reference term (1 +- b) of section 16.1, without the amplitude correction), bit 6 the class of the published window (1 resolved, 0 noise-limited), set only where the gain is applied at the cell and id 6 covers the frequency; elsewhere bits 4..6 are 0 (section 16.1) |
+| 65 | u8 | OCAL flags (capability bit 26): bit 0 the gain correction of the own calibration area applied to this result, bit 1 a GAIN section calibrates this frequency but not this range / gain cell, bit 2 OCAL_LOCK holds the codes, bit 3 OF_RETAKE (section 16.2); capability bit 29: bit 4 the amplitude correction of section id 6 applied, bit 5 id 6 covers this frequency but not this reading (bias, excluded range, a gain code without its table, or an amplitude outside the code's extent: zeta nu with the reference term (1 +- b) of section 16.1, without the amplitude correction), bit 6 the class of the published window (1 resolved, 0 noise-limited), set only where the gain is applied at the cell and id 6 covers the frequency; capability bit 30: bit 7, set with bit 4 when id 6's valid byte of the frequency has bit 2 (phase nodes not written: the magnitude part of the amplitude correction applied); elsewhere bits 4..7 are 0 (section 16.1) |
 
 Value block (15 bytes):
 
@@ -470,9 +470,10 @@ calibration's store quantity (|Zbar| for the short, |Zbar| minus the short entry
 types), which can be negative.
 
 With capability bit 26 the result can carry the gain correction of the own calibration area
-(section 16): where a GAIN section calibrates the frequency and the range / gain cell (all four
-mask bits), |Z| and theta are K zeta nu sum V' / sum I' and the vendor decade interpolation is not
-applied; everywhere else the result is the one without the area.
+(section 16): where a GAIN section (id 1, or with capability bit 30 id 9 GAIN2) calibrates the
+frequency and the range / gain cell (all four mask bits), |Z| and theta are K zeta nu sum V' / sum I'
+and the vendor decade interpolation is not applied; everywhere else the result is the one without
+the area.
 
 ### 6.3 COMPARE (50 bytes; 29 before capability bit 23)
 
@@ -901,7 +902,7 @@ BOOT_STATUS and BOOT_BEGIN (the free slot is erased and written again).
 
 ## 14. Capability bits and versioning
 
-INFO bits (bits 0..19 and 21..29 set in this firmware, 0x3FEFFFFF): 0 STATE / STREAM, 1 SCREEN, 2 KEY,
+INFO bits (bits 0..19 and 21..30 set in this firmware, 0x7FEFFFFF): 0 STATE / STREAM, 1 SCREEN, 2 KEY,
 3 LCR_TABLES / LCR_SET, 4 MEASURE / MEASURE_STREAM, 5 COMPARE / COMPARE_SET, 6 HOLD, 7 CALIBRATE,
 8 SETTINGS_TABLES / SET / SAVE, 9 CAL_READ, 10 SCREENSHOT, 11 MEM_READ, 12 events, 13 UPDATE_MODE,
 14 BOOT_*, 15 BATTERY, 16 POWER_OFF, 17 RESTORE_DEFAULTS, 18 settings recovery (SETTINGS_RESTORE_B,
@@ -926,6 +927,14 @@ queued (section 6.4).
 bodies up to 0x1FA0 bytes, OCAL_INFO byte 26, MEASURE byte 65 bits 4..6, OCAL_RAW class byte
 bit 1. A host sends a body with id 6 only to firmware with this bit: firmware without it refuses
 a body above 0x9C0 bytes (status 2) and skips id 6 in a record, applying id 1 alone.
+30 section id 9 GAIN2 (section 16.1): the gains as logarithms with a per-frequency exponent and the
+0.5 V bias deltas; id-6 valid bit 2 (phase nodes not written) and MEASURE byte 65 bit 7; OCAL_INFO
+byte 27 (the gain format in use) and bytes 60 / 61 (present / rejected bits of ids 8..15). A host
+sends a body with id 9 only to firmware with this bit: firmware without it skips id 9 in a record,
+so with an id-9 record it has no gain section, refuses id 6 by the pair rule and reads without the
+area. `lc1020e.py update` therefore refuses an image without this bit while the active record
+holds id 9, unless `--downgrade BODY` names a body with id 1 and without id 9, which it writes
+first (after backups of both settings copies and both slots next to BODY).
 
 Rules: the protocol version changes only when the frame format or the meaning of an existing field
 changes. Within a version, records and answers grow only at the end, new commands and events get
@@ -985,25 +994,39 @@ Body: sections {id u16, length u16, body}, ids strictly ascending, each length a
 | 4 | MONITOR | mask u32 (bit fi), kV[6] f32 (V rms per count of peak amplitude at V gain 1) (28) | uncalibrated |
 | 5 | BIAS | DC-midpoint limit u16 counts, pad u16 = 0 (4) | 4 counts |
 | 6 | OFFS | capability bit 29: the amplitude correction, below (5848) | id 1 alone |
+| 9 | GAIN2 | capability bit 30: the gains as logarithms and the 0.5 V bias deltas, below (6 x 260 = 1560) | no correction (with id 1 absent) |
+
+A body holds id 1 or id 9, never both (write: status 2, section 9, index 0xFFF9; at a start a record
+with both present uses neither: rejected bits 1 and 9, flag 5, every reading without the gains).
+
+Id 9 GAIN2 (capability bit 30). Per frequency index fi 0..5, 260 bytes: zeta magnitude mask u32 (bit
+8 c8 + c6), zeta phase mask u32, nu magnitude mask u8 (bit c5), nu phase mask u8 (the masks at the
+offsets of id 1's), e_mag u8, e_pha u8 (0..3); 40 items {ln i16, arg i16}, zeta[c8][c6] at 8 c8 + c6
+then nu[c5] at 32 + c5: ln zeta = (ln << e_mag) x 4e-6, arg zeta = (arg << e_pha) x 4e-6 radians
+(ranges +-0.131, +-0.262, +-0.524, +-1.049 for e 0..3); the bias block: valid u8 (bit 0 only), nu
+bias mask u8 (bit c5), e u8 (0..7), u8 = 0, zeta bias mask u32 (bit 8 c8 + c6), 40 deltas {ln i8, arg
+i8} in the item order, (delta << e) x 1e-6.
 
 Id 6 OFFS (capability bit 29). Header (64 bytes): K u8 = 15, gauge index u8 = 2, u16 = 0, node
 amplitudes A[0..14] f32 (counts; strictly decreasing, A[0] <= 2047.5, A[2] = 1141 exactly,
 A[14] >= 0.5). Then per frequency index fi 0..5, 964 bytes: valid u8 (bit 0 fi written, bit 1
-bias 0.5 V allowed, bits 2, 3 = 0, bits 4..7: range c8 0..3 excluded), mV u8 (bit c5: the V table
+bias 0.5 V allowed, bit 2 (capability bit 30) phase nodes not written: every im node of the
+entries with a mask bit is 0, bit 3 = 0, bits 4..7: range c8 0..3 excluded), mV u8 (bit c5: the V table
 of gain code c5 present), mI u8 (bit c6), u8 = 0; then 16 entries of 60 bytes, the V tables of c5
 0..7 and then the I tables of c6 0..7: A_lo u16, A_hi u16 (the amplitude range of the code the
 table holds, in 1 / 16 count), 14 nodes {re i16, im i16}. Node k (amplitude A[k]) is stored at
 index k for k 0, 1 and at k - 1 for k 3..14; node 2 (1141 counts) is 0 and not stored. Stored
 indices 0..3 (nodes at 2047.5 .. 620 counts) are in units of 1e-6, indices 4..13 (310 .. 0.605
 counts) in 1e-5. re is the ln-magnitude part and im the phase part (radians) of d.
-Id 6 needs id 1 in the same body (write: status 2, section 6, index 0xFFFC). Every mV bit c5 of
-fi needs both nu bits of c5 in GAIN at fi, every mI bit c6 some range c8 whose zeta[c8][c6] has
-both bits (index 0xFFFB). At a start an id 6 that breaks a rule, or comes without a GAIN section
-in use, is rejected (bit 6 of sections rejected, flag 5) and GAIN alone applies.
+Id 6 needs id 1 or id 9 in the same body (write: status 2, section 6, index 0xFFFC). Every mV bit
+c5 of fi needs both nu bits of c5 in that gain section at fi, every mI bit c6 some range c8 whose
+zeta[c8][c6] has both bits (index 0xFFFB). At a start an id 6 that breaks a rule, or comes without
+a gain section in use, is rejected (bit 6 of sections rejected, flag 5) and the gains alone apply.
 Firmware without capability bit 29 skips id 6 in a record (GAIN applies alone) and refuses a
 body above 0x9C0 bytes.
 
-Other ids are skipped by this firmware (format stays 1). Value rules (the meter checks them at
+Other ids are skipped by this firmware (format stays 1); with capability bit 30 ids 7, 8 and 10..15
+set their present bit (OCAL_INFO bytes 20, 60), ids 16 and above none. Value rules (the meter checks them at
 the write, status 2 with the section and entry, and at every start, where a failing section keeps
 its default): GAIN pad 0; every factor with a mask bit: re and im finite, 0.25 <= re^2 + im^2 <= 4,
 re > 0, 4 re^2 >= re^2 + im^2 (entry index 41 fi + k: k 0..31 zeta, 32..39 nu, 40 the pad);
@@ -1013,7 +1036,15 @@ BIAS 1..4095, pad 0 (index 0 / 1); OFFS (capability bit 29) the header rules abo
 0xFFFA), per fi (index 17 fi + k): k 0 the four bytes (pad 0, valid bits 2, 3 clear, without
 valid bit 0 neither bit 1 nor a mask bit), k 1 + c the V entry c, 9 + c the I entry c: with its
 mask bit A_lo < A_hi, 16 A[14] <= A_lo, A_hi <= 16 A[0] and every stored re, im within
--30000..30000; without it all 60 bytes 0. A structure fault (a header crossing the end: id 0xFF, a
+-30000..30000, with valid bit 2 every im 0; without it all 60 bytes 0. GAIN2 (capability bit 30),
+per fi (index 82 fi + k): k 40 e_mag and e_pha 0..3; k 0..39 (zeta item k, nu item k - 32) an ln
+item with its magnitude bit within -K_ln..K_ln, without it 0, an arg item with its phase bit within
+-K_arg..K_arg, without it 0, K = 32767 at e 0..2 (so -32768 is refused), at e 3 K_ln 21660 and K_arg
+32724 (|ln| <= ln 2, |arg| <= pi / 3, id 1's factor bounds); k 41 the bias head: valid bits 1..7
+clear, e 0..7, the pad 0, without valid bit 0 no bias bit, a zeta bias bit only where the cell has
+both gain bits, a nu bias bit only where nu has both; k 42..81 (zeta delta k - 42, nu delta k - 74)
+without its bias bit both bytes 0. At the write also: bias valid at fi needs id 6 in the body with
+valid bit 1 at fi (index 82 fi + 41). A structure fault (a header crossing the end: id 0xFF, a
 length past the end, ids not ascending, a known id with another length) gives index 0xFFFF.
 
 The gain is applied to a reading only when the cell (c8, c6, c5) of the window has all four mask
@@ -1027,12 +1058,22 @@ bit c5 and mI bit c6; A_V (OCAL_RAW) lies in A_lo / 16 .. A_hi / 16 of the V ent
 that of the I entry c6. Then g_V = exp(-d_V(A_V)), g_I = exp(+d_I(A_I)), where d of an entry is
 linear in s = 1000 / A between the two nodes around s (complex: re and im each), and exp is the
 series 1 + v + v^2 / 2 + .. + v^7 / 5040. Otherwise the reading gets zeta nu (1 +- b) and bits
-0 and 5. b is the reference-channel term of the window estimator, b = sigma_ref^2 / (64
+0 and 5. With valid bit 2 at fi (capability bit 30) an applied correction also sets bit 7. b is the reference-channel term of the window estimator, b = sigma_ref^2 / (64
 A_ref^2), computed as sigma_ref^2 (1000 / A_ref)^2 x 1e-6 / 64, with sigma_ref^2 and A_ref of the
 window's reference channel (OCAL_RAW class bit 1: I, else V; its sigma^2 and A fields);
 1 + b with I the reference, 1 - b with V; no term when b > 1 / 16 (the reference's S/N
 8 A / sigma below 4) or b is not finite. The amplitude correction is fitted by the host from
 the meter's own amplitude sweeps; its physical source is not known.
+
+With id 9 in use (capability bit 30) the gains of the cell are ln zeta and ln nu as above, and every
+exponential is the same series: without id 6 for fi, Z = K exp(ln zeta + ln nu) sum V' / sum I' (no
+b term), bit 0; with id 6 for fi the tests above, where at 0.5 V the cell also needs the bias
+block's valid bit 0, its zeta bias bit (8 c8 + c6) and the nu bias bit c5; then z = ln zeta [+ delta
+zeta] + d_I(A_I), n = ln nu [+ delta nu] - d_V(A_V) (the deltas at 0.5 V only) and Z = K exp(z + n)
+(1 +- b) sum V' / sum I', bits 0 and 4; otherwise K exp(ln zeta + ln nu) (1 +- b), bits 0 and 5. The
+MONITOR magnitudes |zeta|, |nu| are exp of the real parts. The first term the series leaves out,
+|v|^8 / 8!, is 2.5e-13 at |v| = 0.1 and 3.9e-2 at |v| = 2.51 (both gains at the outer bounds |ln| =
+ln 2, |arg| = pi / 3).
 
 ### 16.2 OCAL_INFO (64 bytes)
 
@@ -1045,7 +1086,11 @@ other slot's sequence u32 (0 when CRC-invalid; with no active record the higher 
 sequence of both slots), active CRC u32, sections present u8 (bit = id), gain frequencies u8 (bit
 fi: some cell with all four bits), monitor frequencies u8, sections rejected u8, T_max u16 (the
 longest settle in use, at least 26 ms), OFFS frequencies u8 (capability bit 29: bit fi, valid
-bit 0 of fi in the id 6 in use; 0 before it), pad u8, META time u32, META note 28 bytes, pad 4.
+bit 0 of fi in the id 6 in use; 0 before it), gain format u8 (capability bit 30: 0 none, 1 id 1, 9
+id 9 in use; before it a pad, 0), META time u32, META note 28 bytes, present bits of ids 8..15 u8
+(byte 60, bit id - 8; capability bit 30), rejected bits of ids 8..15 u8 (byte 61), pad 2 (bytes
+62, 63; before capability bit 30 bytes 60..63 are a pad, 0). Sections present and rejected (bytes
+20, 23) carry ids 0..7.
 
 Choice of the active record at every start and after every write: the own records (this chip's
 UID) in force; the higher sequence wins (slot 0 on equal ones); of format 1 it is active, of

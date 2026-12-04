@@ -104,17 +104,23 @@ RAW_DCLAMP = 0x04
 # revision 8 / 8b / 8c): OCAL_INFO byte 26 = the frequencies whose id-6 block has valid bit 0, MEASURE
 # byte 65 bits 4 / 5 / 6, OCAL_RAW class byte bit 1, OCAL_WRITE bodies up to BODY_MAX.
 CAP_OCAL_OFFS = 29
-BODY_MAX = 0x1FA0           # staging 0x2001E000: header 0x40 + body 0x1FA0, ending at 0x2001FFDF
+# Capability bit 30: section 9 GAIN2, the gains as i16 logarithms with a per-frequency exponent and the
+# 0.5 V bias deltas (OWN_CAL_DESIGN R10a.8 with R10c.10): OCAL_INFO byte 27 = the gain format in use,
+# bytes 60 / 61 = the present / rejected bits of ids 8 .. 15, id-6 valid bit 2, MEASURE byte 65 bit 7.
+CAP_OCAL_GAIN2 = 30
+BODY_MAX = 0x1FA0          # staging 0x2001E000: header 0x40 + body 0x1FA0, ending at 0x2001FFDF
 BODY_MAX_OLD = 0x9C0        # firmware before bit 29
 # MEASURE byte 65 (capability bit 26; bits 4 .. 6 with bit 29)
 MEAS_GAIN, MEAS_GAIN_CELL, MEAS_LOCK, MEAS_RETAKE = 0x01, 0x02, 0x04, 0x08
 MEAS_OFFS = 0x10            # the amplitude correction d applied to this result
 MEAS_OFFS_OUT = 0x20        # id 6 covers the frequency, not this reading (zeta nu only)
 MEAS_CLASS = 0x40           # the class of the published window (RW_CLS bit 0): 1 resolved, 0 noise-limited
+MEAS_NOPH = 0x80            # (bit 30) with bit 4: id 6 of the frequency has valid bit 2, phase nodes not written
 MEAS_OCAL_NAMES = {MEAS_GAIN: 'gain applied', MEAS_GAIN_CELL: 'GAIN for the frequency, not this cell',
                    MEAS_LOCK: 'lock', MEAS_RETAKE: 'retake short/open', MEAS_OFFS: 'amplitude correction applied',
                    MEAS_OFFS_OUT: 'id 6 covers the frequency, not this reading',
-                   MEAS_CLASS: 'published window resolved'}
+                   MEAS_CLASS: 'published window resolved',
+                   MEAS_NOPH: 'amplitude correction without its phase part'}
 # OCAL_RAW class byte (byte 22): bit 0 the class (0 noise-limited, 1 resolved), bit 1 (bit 29) the
 # reference channel of the window's rotation is I (meas.s MO_REF); bit 1 clear: V (or older firmware)
 RAW_CLASS, RAW_REF_I = 0x01, 0x02
@@ -123,8 +129,10 @@ RAW_CLASS, RAW_REF_I = 0x01, 0x02
 REC_MAGIC = 0x4C41434F
 REC_HDR = 0x40
 SID_META, SID_GAIN, SID_CLIP, SID_SETTLE, SID_MONITOR, SID_BIAS, SID_OFFS = 0, 1, 2, 3, 4, 5, 6
+SID_GAIN2 = 9               # capability bit 30 (OWN_CAL_DESIGN R10a.8, R10c.10)
 SEC_LENS = {SID_META: 32, SID_GAIN: 1992, SID_CLIP: 64, SID_SETTLE: 84, SID_MONITOR: 28, SID_BIAS: 4,
-            SID_OFFS: 5848}
+            SID_OFFS: 5848, SID_GAIN2: 1560}
+GAIN_BLOCK = 332            # id-1 block of one frequency (masks at the same offsets as id 9's)
 OFFS_NODES = (2047.5, 1968.0, 1141.0, 803.0, 620.0) + tuple(620.0 / 2 ** k for k in range(1, 11))
 OFFS_K = 15
 OFFS_GAUGE = 2              # node 1141: 0 in every table, not stored
@@ -195,9 +203,10 @@ def offs_unpack(body):
 
 
 def offs_validate(body):
-    """The value rules of id 6 (OWN_CAL_DESIGN R8.4 item 3 as R8b.6 item 2): returns None or the
-    status-2 entry index the meter gives (0xFFFA the header; 17 fi + k, k 0 the four bytes, 1 + c V
-    entry c, 9 + c I entry c)."""
+    """The value rules of id 6 (OWN_CAL_DESIGN R8.4 item 3 as R8b.6 item 2, valid bit 2 of R10a.8 f):
+    returns None or the status-2 entry index the meter gives (0xFFFA the header; 17 fi + k, k 0 the
+    four bytes, 1 + c V entry c, 9 + c I entry c). Valid bit 3 is refused; bits 1 and 2 need bit 0;
+    with bit 2 every im node of an entry with its mask bit is 0 (ocal.s ocal_vs_offs)."""
     d = offs_unpack(body)
     a = d['nodes']
     if (d['k'] != OFFS_K or d['gauge'] != OFFS_GAUGE or d['pad'] != 0 or a[OFFS_GAUGE] != 1141.0
@@ -207,7 +216,7 @@ def offs_validate(body):
     lo_min, hi_max = 16.0 * a[OFFS_K - 1], 16.0 * a[0]
     for fi, b in enumerate(d['blocks']):
         v = b['valid']
-        if (v & 0x0C) or b['pad'] or ((v & 2) and not v & 1) or (not v & 1 and (b['mv'] or b['mi'])):
+        if (v & 0x08) or b['pad'] or ((v & 6) and not v & 1) or (not v & 1 and (b['mv'] or b['mi'])):
             return 17 * fi
         raw = b['raw']
         for e in range(16):
@@ -223,16 +232,23 @@ def offs_validate(body):
                 return 17 * fi + 1 + e
             if any(abs(re) > OFFS_LIM or abs(im) > OFFS_LIM for re, im in nd):
                 return 17 * fi + 1 + e
+            if v & 4 and any(im for _, im in nd):
+                return 17 * fi + 1 + e
     return None
 
 
-def offs_cross_ok(offs_body, gain_body):
-    """The cross-mask rule (R8.4 item 2): every mV bit c5 at fi needs the id-1 nu magnitude and phase
-    bits of c5 at fi; every mI bit c6 some zeta[c8][c6] with both bits at fi. gain_body: the 1992 bytes
-    of id 1. Returns None or (fi, 'V' / 'I', code) of the first breach."""
+def offs_cross_ok(offs_body, gain_body, gain_id=SID_GAIN):
+    """The cross-mask rule (R8.4 item 2): every mV bit c5 at fi needs the gain section's nu magnitude
+    and phase bits of c5 at fi; every mI bit c6 some zeta[c8][c6] with both bits at fi. gain_body: the
+    1992 bytes of id 1 (gain_id SID_GAIN) or the 1560 bytes of id 9 (gain_id SID_GAIN2); the masks lie
+    at the same offsets of both block formats (ocal.s ocal_xmask). Returns None or (fi, 'V' / 'I',
+    code) of the first breach."""
+    if gain_id not in (SID_GAIN, SID_GAIN2):
+        raise ValueError('gain section id %r' % gain_id)
+    stride = GAIN_BLOCK if gain_id == SID_GAIN else G2_LEN
     d = offs_unpack(offs_body)
     for fi, b in enumerate(d['blocks']):
-        zm, zp, nm, npa = struct.unpack_from('<IIBB', gain_body, fi * 332)
+        zm, zp, nm, npa = struct.unpack_from('<IIBB', gain_body, fi * stride)
         for c in range(8):
             if (b['mv'] >> c) & 1 and not ((nm >> c) & 1 and (npa >> c) & 1):
                 return (fi, 'V', c)
@@ -240,6 +256,142 @@ def offs_cross_ok(offs_body, gain_body):
                                               for c8 in range(4)):
                 return (fi, 'I', c)
     return None
+
+
+# Section 9 GAIN2 (OWN_CAL_DESIGN R10a.8 with R10c.10; ocal.s G2_*): per frequency 260 bytes,
+# u32 zeta magnitude mask, u32 zeta phase mask (bit 8 c8 + c6), u8 nu magnitude mask, u8 nu phase
+# mask (bit c5), u8 e_mag, u8 e_pha (0 .. 3); 40 x {i16 ln, i16 arg} items (zeta 8 c8 + c6, then nu
+# c5) in units of 4e-6 x 2^e; the bias block: u8 valid (bit 0), u8 nu bias mask, u8 e (0 .. 7),
+# u8 0, u32 zeta bias mask, 40 x {i8 ln, i8 arg} deltas in units of 1e-6 x 2^e.
+G2_ZM, G2_ZP, G2_NM, G2_NP, G2_EM, G2_EP, G2_IT = 0, 4, 8, 9, 10, 11, 12
+G2_BV, G2_BNM, G2_BE, G2_BPAD, G2_BZM, G2_BD = 172, 173, 174, 175, 176, 180
+G2_LEN = 260
+G2_BODY = 6 * G2_LEN        # 1560
+G2_ITEMS = 40               # zeta 0 .. 31, nu 32 .. 39
+G2_IDX = 82                 # status-2 entry index 82 fi + k
+G2_KEXP, G2_KBH, G2_KBD = 40, 41, 42    # k: the exponents, the bias head, delta j at 42 + j
+G2_EMAX, G2_BEMAX = 3, 7
+G2_KI16 = 32767             # |item| limit at e 0 .. 2 (-32768 refused)
+G2_KLN3 = 21660             # |ln| limit at e 3: floor(ln 2 / 32e-6)
+G2_KARG3 = 32724            # |arg| limit at e 3: floor((pi / 3) / 32e-6)
+G2_UNIT = 4e-6              # item unit at e 0 (the firmware multiplies by the f32 nearest, 0x368637BD)
+G2_BUNIT = 1e-6             # delta unit at e 0 (f32 0x358637BD)
+OX_BOTH = 0xFFF9            # OCAL_WRITE status 2 index: id 9 with id 1 in the same body (section 9)
+
+
+def g2_limits(e_mag, e_pha):
+    """(K_ln, K_arg): the integer bounds of the ln and arg items at these exponents (R10c.10)."""
+    return (G2_KLN3 if e_mag == 3 else G2_KI16), (G2_KARG3 if e_pha == 3 else G2_KI16)
+
+
+def gain2_build(blocks):
+    """The 1560-byte id-9 body from 6 per-frequency dicts (None or a missing key: 0). Keys: zm, zp
+    (u32), nm, np (u8), e_mag, e_pha (u8), items (list of 40 (ln, arg) integers; zeta 8 c8 + c6, then
+    nu c5), bv, bnm, be (u8), bzm (u32), deltas (list of 40 (ln, arg) integers -128 .. 127). Packs
+    only (a field that does not fit its integer type raises ValueError); the value rules are
+    gain2_validate's, so a caller writing to a meter checks the result with it."""
+    if len(blocks) != 6:
+        raise ValueError('id 9: %d frequency blocks, 6 expected' % len(blocks))
+    out = b''
+    for fi, b in enumerate(blocks):
+        b = b or {}
+        items = list(b.get('items') or [(0, 0)] * G2_ITEMS)
+        deltas = list(b.get('deltas') or [(0, 0)] * G2_ITEMS)
+        if len(items) != G2_ITEMS or len(deltas) != G2_ITEMS:
+            raise ValueError('id 9 fi %d: %d items, %d deltas, 40 each expected' % (fi, len(items), len(deltas)))
+        try:
+            blk = struct.pack('<IIBBBB', b.get('zm', 0), b.get('zp', 0), b.get('nm', 0), b.get('np', 0),
+                              b.get('e_mag', 0), b.get('e_pha', 0))
+            blk += b''.join(struct.pack('<hh', int(ln), int(ag)) for ln, ag in items)
+            blk += struct.pack('<BBBBI', b.get('bv', 0), b.get('bnm', 0), b.get('be', 0), 0, b.get('bzm', 0))
+            blk += b''.join(struct.pack('<bb', int(ln), int(ag)) for ln, ag in deltas)
+        except struct.error as e:
+            raise ValueError('id 9 fi %d: %s' % (fi, e))
+        out += blk
+    if len(out) != G2_BODY:
+        raise ValueError('id 9 body of %d bytes' % len(out))
+    return out
+
+
+def gain2_parse(body):
+    """The id-9 body as 6 dicts with the keys of gain2_build plus pad (the byte at 175) and raw (the
+    260 bytes of the block)."""
+    if len(body) != G2_BODY:
+        raise ValueError('id 9 body of %d bytes, %d expected' % (len(body), G2_BODY))
+    out = []
+    for fi in range(6):
+        o = fi * G2_LEN
+        zm, zp, nm, npa, em, ep = struct.unpack_from('<IIBBBB', body, o)
+        it = struct.unpack_from('<80h', body, o + G2_IT)
+        bv, bnm, be, pad, bzm = struct.unpack_from('<BBBBI', body, o + G2_BV)
+        dl = struct.unpack_from('<80b', body, o + G2_BD)
+        out.append({'zm': zm, 'zp': zp, 'nm': nm, 'np': npa, 'e_mag': em, 'e_pha': ep,
+                    'items': [(it[2 * k], it[2 * k + 1]) for k in range(G2_ITEMS)],
+                    'bv': bv, 'bnm': bnm, 'be': be, 'pad': pad, 'bzm': bzm,
+                    'deltas': [(dl[2 * k], dl[2 * k + 1]) for k in range(G2_ITEMS)],
+                    'raw': bytes(body[o:o + G2_LEN])})
+    return out
+
+
+def gain2_validate(body):
+    """The value rules of id 9 (R10a.8 with R10c.10), in the order of ocal.s ocal_vs_g2: returns None
+    or the status-2 entry index the meter gives, 82 fi + k. Per fi: k 40 e_mag, e_pha 0 .. 3; k 0 .. 39
+    (zeta item k, nu item k - 32): an ln item with its magnitude bit within -K_ln .. K_ln, without it
+    0, then the arg item likewise with its phase bit and K_arg (g2_limits); k 41 the bias head: valid
+    bits 1 .. 7 clear, e 0 .. 7, the pad byte 0, no bias bit without valid bit 0, a zeta bias bit only
+    where the cell has both gain bits, a nu bias bit only where nu has both; k 42 .. 81 (zeta delta
+    k - 42, nu delta k - 74): without its bias bit both bytes 0."""
+    for fi, b in enumerate(gain2_parse(body)):
+        base = G2_IDX * fi
+        if b['e_mag'] > G2_EMAX or b['e_pha'] > G2_EMAX:
+            return base + G2_KEXP
+        kln, karg = g2_limits(b['e_mag'], b['e_pha'])
+        for k, (ln, ag) in enumerate(b['items']):
+            mm, mp, bit = (b['zm'], b['zp'], k) if k < 32 else (b['nm'], b['np'], k - 32)
+            if (mm >> bit) & 1:
+                if not -kln <= ln <= kln:
+                    return base + k
+            elif ln:
+                return base + k
+            if (mp >> bit) & 1:
+                if not -karg <= ag <= karg:
+                    return base + k
+            elif ag:
+                return base + k
+        zmask, nmask = b['bzm'], b['bnm']
+        if (b['bv'] & 0xFE or b['be'] > G2_BEMAX or b['pad'] or (not b['bv'] & 1 and (zmask or nmask))
+                or zmask & ~(b['zm'] & b['zp']) & 0xFFFFFFFF or nmask & ~(b['nm'] & b['np']) & 0xFF):
+            return base + G2_KBH
+        for j, (dl, da) in enumerate(b['deltas']):
+            mask, bit = (zmask, j) if j < 32 else (nmask, j - 32)
+            if not (mask >> bit) & 1 and (dl or da):
+                return base + G2_KBD + j
+    return None
+
+
+def gain2_bias_ok(gain2_body, offs_body=None):
+    """The write's bias rule of id 9 (R10a.8, ocal.s ocal_g2bias): a fi whose bias valid bit 0 is set
+    needs an id 6 in the same body with valid bit 1 (0.5 V allowed) at fi. Returns None or the first
+    fi that breaks it (the meter answers id 9, index 82 fi + 41)."""
+    for fi, b in enumerate(gain2_parse(gain2_body)):
+        if b['bv'] & 1 and (offs_body is None or not offs_body[OFFS_HDR + fi * OFFS_BLOCK] & 2):
+            return fi
+    return None
+
+
+def body_sections(body):
+    """The (id, length) headers of an OCAL_WRITE body in order, walked as ocal.s ocal_validate does;
+    a header that crosses the end or a length that does not fit raises ValueError."""
+    out, pos = [], 0
+    while pos < len(body):
+        if pos + 4 > len(body):
+            raise ValueError('section header crosses the end at 0x%X' % pos)
+        sid, ln = struct.unpack_from('<HH', body, pos)
+        if ln % 4 or pos + 4 + ln > len(body):
+            raise ValueError('section %d at 0x%X: length %d' % (sid, pos, ln))
+        out.append((sid, ln))
+        pos += 4 + ln
+    return out
 
 
 def parse_record(data):
@@ -260,7 +412,8 @@ def parse_record(data):
         if pos + 4 > length:
             raise ValueError('section header crosses the end at 0x%X' % pos)
         sid, ln = struct.unpack_from('<HH', data, pos)
-        if pos + 4 + ln > length or ln % 4 or (secs and sid <= secs[-1][0]):
+        if (pos + 4 + ln > length or ln % 4 or (secs and sid <= secs[-1][0])
+                or (sid in SEC_LENS and ln != SEC_LENS[sid])):
             raise ValueError('section %d at 0x%X: length %d or order' % (sid, pos, ln))
         secs.append((sid, bytes(data[pos + 4:pos + 4 + ln])))
         pos += 4 + ln
@@ -365,7 +518,8 @@ CAPS = ['STATE / STREAM', 'SCREEN', 'KEY', 'LCR_TABLES / LCR_SET', 'MEASURE / ME
         'own calibration area (OCAL_*, MONITOR)',                  # bit 26
         'start-up diagnostics (INFO 46..57)',                      # bit 27
         'OCAL_LEVEL (DAC test amplitude)',                         # bit 28
-        'section 6 OFFS (amplitude tables), OCAL_INFO byte 26']    # bit 29
+        'section 6 OFFS (amplitude tables), OCAL_INFO byte 26',    # bit 29
+        'section 9 GAIN2 (logarithmic gains, bias deltas), OCAL_INFO bytes 27 / 60 / 61']   # bit 30
 # INFO bytes 46..53 (capability bit 27): progress word = 0x5350 << 16 | clock flags << 8 | stage
 # (firmware/own/own.inc BOOT_PROG, revision 17)
 BOOT_TAG = 0x5350
@@ -633,7 +787,9 @@ class Measure:
                          # frequency but not this cell, bit 2 lock, bit 3 retake short / open;
                          # capability bit 29: bit 4 amplitude correction d applied, bit 5 id 6
                          # covers the frequency but not this reading, bit 6 the published window's
-                         # class (1 resolved, 0 noise-limited) (MEAS_OCAL_NAMES)
+                         # class (1 resolved, 0 noise-limited); capability bit 30: bit 7 (with
+                         # bit 4) id 6 of the frequency has valid bit 2, phase nodes not written
+                         # (MEAS_OCAL_NAMES)
     SIZE = 64
 
     @classmethod
@@ -740,14 +896,28 @@ class OcalInfo:
     meta_time: int
     meta_note: str
     offs_freqs: int = 0      # byte 26 (capability bit 29): bit fi = the id-6 block of fi has valid bit 0
-                             # (OCS_OFREQ); byte 27 pad 0. Before bit 29 the pad, 0.
+                             # (OCS_OFREQ). Before bit 29 the pad, 0.
+    gfmt: int = 0            # byte 27 (capability bit 30): the gain format in use, 0 none, 1 id 1 GAIN,
+                             # 9 id 9 GAIN2 (OCS_GFMT). Before bit 30 the pad, 0.
+    present_hi: int = 0      # byte 60 (bit 30): present bits of ids 8 .. 15 (bit id - 8)
+    rejected_hi: int = 0     # byte 61 (bit 30): rejected bits of ids 8 .. 15
+
+    @property
+    def present16(self):
+        """Present bits of ids 0 .. 15 (bit id): byte 20 | byte 60 << 8."""
+        return self.present | self.present_hi << 8
+
+    @property
+    def rejected16(self):
+        """Rejected bits of ids 0 .. 15 (bit id): byte 23 | byte 61 << 8."""
+        return self.rejected | self.rejected_hi << 8
 
     @classmethod
     def parse(cls, d):
         if len(d) < 64:
             raise MeterError('OCAL_INFO of %d bytes, expected 64' % len(d))
-        fl, sl, fm, ln, sq, oq, cr, pr, gf, mf, rj, tm, of, _, mt = struct.unpack_from('<IBBHIIIBBBBHBBI', d, 0)
-        return cls(fl, sl, fm, ln, sq, oq, cr, pr, gf, mf, rj, tm, mt, _text(d[32:60]), of)
+        fl, sl, fm, ln, sq, oq, cr, pr, gf, mf, rj, tm, of, gm, mt = struct.unpack_from('<IBBHIIIBBBBHBBI', d, 0)
+        return cls(fl, sl, fm, ln, sq, oq, cr, pr, gf, mf, rj, tm, mt, _text(d[32:60]), of, gm, d[60], d[61])
 
 
 @dataclass
@@ -1017,6 +1187,45 @@ def check_uf2(data):
             raise MeterError('block %d: target 0x%08X / %d bytes outside the application area'
                              % (i, addr, size))
     return n
+
+
+# The start of h_info (firmware/own/cmd.s) as the assembler encodes it: mov r6, r2; movs r0, #1
+# (PROTO_VERSION); strb r0, [r6, #0]; ldr r0, [pc, #imm8 x 4] (=CAPS_ALL); str.w r0, [r6, #1]. None
+# marks the imm8 byte of the ldr.
+INFO_SIG = (0x16, 0x46, 0x01, 0x20, 0x30, 0x70, None, 0x48, 0xC6, 0xF8, 0x01, 0x00)
+
+
+def uf2_image(data):
+    """The flash bytes of a checked application .uf2 as (base address, bytes); gaps are 0xFF."""
+    check_uf2(data)
+    parts = {}
+    for i in range(len(data) // 512):
+        addr, size = struct.unpack_from('<II', data, 512 * i + 12)
+        parts[addr] = data[512 * i + 32:512 * i + 32 + size]
+    lo, hi = min(parts), max(a + len(b) for a, b in parts.items())
+    img = bytearray(b'\xff' * (hi - lo))
+    for a, b in parts.items():
+        img[a - lo:a - lo + len(b)] = b
+    return lo, bytes(img)
+
+
+def image_caps(data):
+    """The capability word an application .uf2 answers in INFO, read from its h_info: the literal of
+    the ldr that follows INFO_SIG's first six bytes (Thumb ldr literal: Align(address + 4, 4) + imm8 x 4).
+    None when the sequence is not found exactly once (an image of another build: treated as having no
+    capability the caller asks for)."""
+    base, img = uf2_image(data)
+    hits = []
+    for o in range(0, len(img) - len(INFO_SIG) + 1, 2):        # Thumb instructions are halfword aligned
+        if all(x is None or img[o + i] == x for i, x in enumerate(INFO_SIG)):
+            hits.append(o)
+    if len(hits) != 1:
+        return None
+    ldr = base + hits[0] + 6
+    lit = ((ldr + 4) & ~3) + 4 * img[hits[0] + 6]
+    if not base <= lit <= base + len(img) - 4:
+        return None
+    return struct.unpack_from('<I', img, lit - base)[0]
 
 
 def check_slot_file(data, base):
@@ -1558,9 +1767,78 @@ class Meter:
     def boot_install(self):
         self._ok(C['BOOT_INSTALL'])
 
-    def update(self, uf2_path, drive=None, log=print, drive_timeout=60.0, port_timeout=120.0):
-        """Application update: UPDATE_MODE, the .uf2 copied onto the update drive as a file, the
-        port waited for, INFO checked (last update result 1). Returns the new Info."""
+    def active_sections(self):
+        """The section ids of the active own record ([] when none is active); needs capability bit 26."""
+        rec = active_record(self.ocal_info(), self.ocal_slots())
+        if rec is None:
+            return []
+        try:
+            hdr, secs = parse_record(rec)
+        except ValueError as e:
+            raise MeterError('active record: %s' % e)
+        if not hdr['crc_ok']:
+            raise MeterError('active record: CRC-32 does not match')
+        return [sid for sid, _ in secs]
+
+    def gain2_guard(self, data, before, downgrade=None, log=print):
+        """The downgrade rule (OWN_CAL_DESIGN R10a.8 g): an image without capability bit 30 (image_caps)
+        is refused while the active record holds id 9, unless downgrade names a body file holding id 1
+        and not id 9; that body is then written first, after backups of both settings copies and both
+        slots of the area next to it (LC1020E-<UID>-<date>.settings / .ocal), and the new active record
+        is checked to hold id 1 and not id 9. before: the running firmware's Info."""
+        caps = image_caps(data)
+        if caps is not None and caps >> CAP_OCAL_GAIN2 & 1:
+            if downgrade:
+                raise MeterError('--downgrade: the image has capability bit 30 and reads id 9; nothing to do')
+            return
+        if not before.has(CAP_OCAL):
+            if downgrade:
+                raise MeterError('--downgrade: the running firmware has no OCAL_WRITE (capability bit 26)')
+            log('note: the running firmware has no own calibration area commands (bit 26); the area '
+                'is not checked for id 9')
+            return
+        ids = self.active_sections()
+        if SID_GAIN2 not in ids:
+            if downgrade:
+                raise MeterError('--downgrade: the active record holds no id 9; nothing to do')
+            return
+        if not downgrade:
+            raise MeterError('refused: the image %s capability bit 30 and the active record holds id 9 '
+                             '(its readings would be without the area); give --downgrade BODY with an '
+                             'id-1 body' % ('lacks' if caps is not None else 'is of an unknown build without'))
+        with open(downgrade, 'rb') as f:
+            body = f.read()
+        try:
+            bids = [sid for sid, _ in body_sections(body)]
+        except ValueError as e:
+            raise MeterError('--downgrade %s: %s' % (downgrade, e))
+        if SID_GAIN not in bids or SID_GAIN2 in bids:
+            raise MeterError('--downgrade %s: the body must hold id 1 and not id 9 (ids %s)' % (downgrade, bids))
+        if SID_OFFS in bids and not (caps is not None and caps >> CAP_OCAL_OFFS & 1):
+            raise MeterError('--downgrade %s: the body holds id 6 and the image lacks capability bit 29' % downgrade)
+        where = os.path.dirname(os.path.abspath(downgrade))
+        stem = os.path.join(where, 'LC1020E-%s-%s' % (before.uid.hex().upper(), time.strftime('%Y%m%d-%H%M%S')))
+        for ext, content in (('.settings', self.read_copy(0) + self.read_copy(1)), ('.ocal', self.ocal_slots())):
+            with open(stem + ext, 'wb') as f:
+                f.write(content)
+            with open(stem + ext, 'rb') as f:
+                if f.read() != content:
+                    raise MeterError('backup %s%s does not read back' % (stem, ext))
+            log('backup %s%s: %d bytes' % (stem, ext, len(content)))
+        res, slot, seq = self.ocal_write(body)
+        log('id-1 body written: result %d slot %d sequence %d' % (res, slot, seq))
+        ids = self.active_sections()
+        oi = self.ocal_info()
+        if (SID_GAIN not in ids or SID_GAIN2 in ids
+                or (before.has(CAP_OCAL_GAIN2) and (oi.gfmt != SID_GAIN or oi.present16 >> SID_GAIN2 & 1))):
+            raise MeterError('the active record after the write holds ids %s, gain format %d: not updating'
+                             % (ids, oi.gfmt))
+
+    def update(self, uf2_path, drive=None, log=print, drive_timeout=60.0, port_timeout=120.0,
+               downgrade=None):
+        """Application update: the downgrade rule (gain2_guard), UPDATE_MODE, the .uf2 copied onto the
+        update drive as a file, the port waited for, INFO checked (last update result 1). Returns the
+        new Info. downgrade: an id-1 body file for gain2_guard, or None."""
         with open(uf2_path, 'rb') as f:
             data = f.read()
         blocks = check_uf2(data)
@@ -1569,6 +1847,7 @@ class Meter:
                 raise MeterError('give the mount point of the update drive (drive=...)')
             drive = os.path.join('/Volumes', DRIVE_LABEL)
         before = self.info()
+        self.gain2_guard(data, before, downgrade, log)
         log('running: %s, slot %s (version %d)' % (before.firmware, SLOT_NAME.get(before.running_slot,
             before.running_slot), before.slot_version))
         um = self.update_mode()
@@ -1845,7 +2124,13 @@ def cmd_main(a, m):
             print('copy %s (0x%08X): %s' % (n, COPY_BASE['AB'.index(n)], check_copy(cp)[1]))
         print('%s: %d bytes (copy A then copy B, 0x1000 each)' % (a.file, 2 * COPY_SIZE))
     elif c == 'ocal-info':
-        print(m.ocal_info())
+        oi = m.ocal_info()
+        print(oi)
+        if m.info().has(CAP_OCAL_GAIN2):
+            print('gain format %d (%s); ids 8..15 present 0x%02X %s, rejected 0x%02X %s'
+                  % (oi.gfmt, {0: 'none', SID_GAIN: 'id 1 GAIN', SID_GAIN2: 'id 9 GAIN2'}.get(oi.gfmt, '?'),
+                     oi.present_hi, [8 + b for b in range(8) if oi.present_hi >> b & 1],
+                     oi.rejected_hi, [8 + b for b in range(8) if oi.rejected_hi >> b & 1]))
     elif c == 'ocal-backup':
         data = m.ocal_slots()
         uid = m.info().uid.hex().upper()
@@ -1866,6 +2151,10 @@ def cmd_main(a, m):
         if (SID_OFFS in ids or len(body) > BODY_MAX_OLD) and not m.info().has(CAP_OCAL_OFFS):
             sys.exit('refused: the body holds section 6 or exceeds 0x%X bytes and the firmware lacks '
                      'capability bit 29' % BODY_MAX_OLD)
+        # section 9 only to a firmware with capability bit 30 (R10c.12 item 5): an older one keeps it
+        # as an unknown section and reads without gains
+        if SID_GAIN2 in ids and not m.info().has(CAP_OCAL_GAIN2):
+            sys.exit('refused: the body holds section 9 and the firmware lacks capability bit 30')
         print('result %d slot %d sequence %d' % m.ocal_write(body))
     elif c == 'ocal-rollback':
         need_yes(a, 'revoke calibration records')
@@ -1935,7 +2224,7 @@ def cmd_main(a, m):
         print('factory mode word: %d' % m.factory_mode())
     elif c == 'update':
         need_yes(a, 'update')
-        m.update(a.file, drive=a.drive)
+        m.update(a.file, drive=a.drive, downgrade=a.downgrade)
     elif c == 'boot-status':
         st = m.boot_status()
         for i, s in enumerate(st.slots):
@@ -2080,6 +2369,9 @@ def build_parser():
     sp.add_parser('factory-mode', help='FACTORY_MODE')
     x = sp.add_parser('update', help='application update with a .uf2')
     x.add_argument('file')
+    x.add_argument('--downgrade', metavar='BODY',
+                   help='image without capability bit 30 while the active record holds id 9: write this '
+                        'id-1 body first (backups next to it)')
     x.add_argument('--drive', help='mount point of the update drive (default /Volumes/%s)' % DRIVE_LABEL)
     x.add_argument('--yes', action='store_true')
     sp.add_parser('boot-status', help='BOOT_STATUS')

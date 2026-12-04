@@ -39,7 +39,8 @@
 @   OCAL_LOCK active, bit 3 OF_RETAKE; with capability bit 29: bit 4 the amplitude correction
 @   of section id 6 applied, bit 5 id 6 covers the frequency but not this reading, bit 6 the
 @   published window's class where the gain is applied at the cell and id 6 covers the
-@   frequency; ocal.s ocal_meas_flags).
+@   frequency; with capability bit 30: bit 7 with bit 4 when id 6's valid byte of the
+@   frequency has bit 2, phase nodes not written; ocal.s ocal_meas_flags).
 @   Value block (15 bytes): value f32, the word the display formats, as read (R ohm, C nF, L
 @   uH, Z / X ohm, D / Q none, theta degree; fmt_value stores it before the formatter runs, so
 @   a negative R, C, L, D or Q keeps its sign here while its text is 0 or OL, revision 14),

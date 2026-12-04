@@ -50,31 +50,51 @@ after a complete run that ocal_fit.parse_run accepts).
 
 The core (Collector) uses no input(), no time and no serial port: the meter, the clock, the prompt and
 the log are passed in, so tests/test_ocal_run.py runs it on the emulator. Python 3 standard library
-plus tools/lc1020e.py (pyserial only for a real meter) and tools/ocal_fit.py.
+plus tools/lc1020e.py (pyserial only for a real meter) and tools/ocal_fit.py (numpy, OWN_CAL_DESIGN D54).
 
-Since revision 8 (OWN_CAL_DESIGN revision 8 with 8a / 8b / 8c) the command line runs the sweep run
-(SweepCollector); the run above needs --visits:
+Since revision 8 the command line runs the calibration run of OWN_CAL_DESIGN revision 10c (SweepCollector,
+on revision 8 with 8a / 8b / 8c); the run above needs --visits:
     python3 -I tools/ocal_run.py OUTDIR --resistor NAME=OHMS ... --coverage NAME=OHMS ... [--sum NAME=A+B ...]
-                                 [--capacitor NAME=FARAD] [--where NAME=TEXT ...] [--approved-hours H]
-                                 [--resume STATE [--remeasure REPORT.json]] [--port PORT] [--note TEXT]
+                                 [--capacitor NAME=FARAD] [--where NAME=TEXT ...] [--port PORT] [--note TEXT]
+                                 [--resume STATE [--fi LIST] [--remeasure REPORT.json]]
     --resistor   the anchors (references, --uncertainty); --coverage the 1 ohm, 10 ohm, 1 Mohm, 10 Mohm
-                 parts (required, R8c.1 item 6) and a 0.1 ohm one when there is one; --sum a series sum
-                 of two parts (held out, G6); --capacitor report only (D26)
-    --approved-hours  D31's approval (default 78); --resume continues a stopped run from its state file;
-                 --remeasure (with --resume) collects the fit report's re-measure lists (R8b.4)
-  Order (R8.3 [8c S14]): the anchor nearest 1 kohm, 1 ohm, 10 ohm (0.1 ohm), the other anchors, 1 Mohm,
+                 parts (required, R8c.1 item 6, the 10M kept by D53 b) and a 0.1 ohm one when there is one;
+                 --sum a series sum of two parts (held out, G6); --capacitor report only (D48)
+    --resume     continues a stopped run from its state file; --fi LIST (after the plan point) the frequency
+                 indices of round 2 (0..5 = 100, 120, 1000, 10000, 100000, 60 Hz), the others not written;
+                 --remeasure collects the fit report's re-measure lists (R8b.4, R10a.4 item 8)
+  Exit status: 0 complete, 1 refused / aborted / stopped / a restore step failed, 2 usage, 3 stopped at the
+  plan point (STOP; the state is kept, the resume runs round 2).
+  Session start (new run and every resume, R10c.2 item 1): the warm-up on the 1K (autoranged at the check
+  frequency every 60 s until the meter has been on 30 min and the last five readings lie within 30 ppm, at
+  most 90 min); at a resume also the link check against the 1K's first insertion.
+  Round 1, the survey (R10c.3), order R10c.2: the 1K, 1 ohm, 10 ohm (0.1 ohm), the other anchors, 1 Mohm,
   10 Mohm, the sums, the capacitor, short, open, short. Per single part: the part check (|Z| against the
-  value: 2 % anchors and sums, 20 % coverage parts and the capacitor [J]), H1 (100R, 10R, 1R: 60 windows
-  at 1.1 V, R8c.9 item 4), the autoranged record at every fi, then per fi and bias (0, then 0.5 V with
-  STEADY): 4 sweeps (up, down, up, down) of the pairs (pair_c8s) over LADDER, every cell of step_cells
-  read at 2 or more drives, w windows per lock (3, raised by the noise re-check), the clip stop on the
-  up sweeps, after each sweep the targeted steps and the I0 bisection assigned to the part's pairs;
-  after the first up sweep at bias 0 the noise re-check (n0, kappa^2, ocal_fit.planner_check). Sums:
-  every fi, one up sweep; the capacitor at 1 kHz. Terminals as the run above (Collector._terminal).
-  After each part `<base>-ins<NN>.json` (mode x) and `<base>-state.json` (os.replace); after the third
-  part the time check (D32). Resume (R8c.7): resume_check (INFO, OCAL_INFO and the files only), the
-  warm-up and link check on the 1K, then the next part. The final RUNFILE ("format": "ocal8", read by
-  ocal_fit.fit_run8) merges the insertion files.
+  value: 2 % anchors and sums, 20 % coverage parts and the capacitor [J]), the autoranged record at every fi
+  (18a.5 confirmation), H1 (100R, 10R, 1R: 60 windows at 1.1 V, R8c.9 item 4), then sweep 1 at every fi
+  (every in-band point of plan_pair once, its repeat subset of min(n, 24) with two windows, the bottom steps
+  at A 625 for V7, I7, I3) and sweep 2 at every fi (the repeat subset once more, 15 - n third reads with two
+  windows, the top steps and the I0 bisection); after it the noise fit (ocal_fit.noise_laws) and a
+  provisional round-2 time are printed. Sums (pass 'S'): the autoranged cell at 0.1, 0.3, 0.6 V and its c6
+  neighbours at 0.3 V (at c6 0 the cell (c8 - 1, c6 3)). Terminals: TERM_TRIES autoranged attempts, else
+  'autoranged: not steady' at the cell seen most often.
+  Plan point (R10c.5): ocal_fit.plan_run plans round 2 from round 1's data; the printout, `<base>-plan.json`
+  (mode x), then GO or STOP at the prompt.
+  Round 2 (R10c.6): the single parts with planned locks, in the same order: the part check, P's locks per fi
+  (pass 'L'), G-P per fi (a failing part's measured excess, the G-P scale, carried into V; at most two top-ups
+  read at once while P adds locks), the bias pass for the anchors and the 1M
+  (pass 'B'); after each part P re-plans and the runaway guard compares round 2's elapsed and remaining time
+  with the printed total (more than 3600 s over: a new printout and GO / STOP).
+  End (R10c.7): the 1K again, its drift set per fi (pass 'D', 16 points, two windows each).
+  Lock rules: every lock its own OCAL_LEVEL epoch (one OCAL_LEVEL, one OCAL_LOCK; to a lower drive OCAL_LEVEL
+  first), random order from the run's seed, two locks of one point at least 10 s apart; an overloaded lock
+  drops its cell at that and higher drives and is replaced one ladder drive down; a clipped lock drops its
+  cell at that and higher drives; a lock without a window is tried once more, then listed as lost.
+  After each insertion `<base>-ins<NN>.json` (mode x) and `<base>-state.json` (os.replace; the round, the
+  seed, the plan file's SHA-256). Resume (R8c.7): resume_check (INFO, OCAL_INFO and the files only), the
+  session start, then the next insertion. The final RUNFILE ("format": "ocal8", read by ocal_fit.fit_run8)
+  merges the insertion files; its windows carry pass, stay, block and ins (R10c.4), its gp_scale the G-P
+  scales the insertion files recorded (R10c.8), so ocal_fit RUNFILE and a resumed run carry them into V.
 """
 
 import argparse
@@ -83,6 +103,7 @@ import hashlib
 import json
 import math
 import os
+import random
 import re
 import signal
 import struct
@@ -954,25 +975,27 @@ class Collector(object):
 
 
 # =============================================================================================
-# Revision 8: the sweep collector (OWN_CAL_DESIGN R8.3 with 8a / 8b / 8c; the later mark wins)
+# The sweep collector: revision 8 (R8.3 with 8a / 8b / 8c) as amended by revision 10c (OWN_CAL_DESIGN
+# R10c.2 .. R10c.7, R10c.12): two rounds, the plan point, one OCAL_LEVEL epoch per lock
 # =============================================================================================
 
 LADDER = tuple(0.05 * 2 ** (m / 3.0) for m in range(14)) + (1.1,)   # R8b.2 item 3 (OCAL_LEVEL drives, V)
-LADDER6 = tuple(0.05 * 2 ** (m / 6.0) for m in range(27)) + (1.1,)  # R8b.4 G2 row: the ladder 2^(1/6)
+LADDER6 = tuple(0.05 * 2 ** (m / 6.0) for m in range(27)) + (1.1,)  # R8b.4 G2 row: the ladder 2^(1/6) (re-measure)
 DRIVE_MIN, DRIVE_MAX = 0.05, 1.1        # OCAL_LEVEL's lowest value (PROTOCOL 16.6); the clean drive (7b, E15)
-SWEEP_DIRS = ('up', 'down', 'up', 'down')   # D29: 4 sweeps
-WINDOWS = 3                             # D23
+SWEEP_DIRS = ('up', 'down', 'up', 'down')   # revision 8's sweeps (D29); the run no longer sweeps (R10c.12 item 5),
+                                        # tests/test_ocal_fit.py synth8 still draws its synthetic RUNFILE with them
 LEVEL_WORD = 2                          # 0.6 V, bias 0 (R8.3)
 LEVEL_WORD_BIAS = 1                     # 0.3 V: the level 0.6 V is refused under bias (PROTOCOL 5.3, R6.6 item 5)
 BIAS_INDEX = 1                          # 0.5 V
 TOP_TARGET = 2030.0                     # the targeted top step (R8b.2 item 3)
-FLOOR_FACTOR = 0.97                     # the targeted floor step at 0.97 x the needed floor (R8b.2 item 3)
+FLOOR_FACTOR = 0.97                     # targeted_plan's floor step (R8b.2 item 3); the run reads the top steps only
+                                        # (floor steps dropped, R10b.6; R10c.3 item 5)
 PLAN_LO_MID = 38.75                     # low cells of a middle code from node 38.75 (R8b.1 table, p5_full.py)
 BISECT_RATIO = 2 ** (1.0 / 12.0)        # the I0 overshoot steps (R8b.2 item 3)
 BISECT_HALVINGS = 5                     # R8c.6 item 4
-CLIP_SIG = 4.0                          # clip stop: sigma^2 above 4 x the reference (R8.3 item 3 [8a S17])
+CLIP_SIG = 4.0                          # clip rule: sigma^2 above 4 x the reference (R8.3 item 3 [8a S17], R9a.1)
 CLIP_REF_DRIVE = 0.6
-ADC_HI, ADC_LO = 4095, 0                # clip stop: the ADC rails, RW_MAX >= 4095 or RW_MIN <= 0 ([R3 fix]: 4087 / 8
+ADC_HI, ADC_LO = 4095, 0                # clip rule: the ADC rails, RW_MAX >= 4095 or RW_MIN <= 0 ([R3 fix]: 4087 / 8
                                         # tripped on in-band windows, 2048 + 2040 = 4088; the drive clips at about
                                         # 3872 / 212 counts, E14 / E15, which the sigma^2 test catches)
 T_BIAS = 34.0                           # STEADY timeout (R6.6 item 5 [E6])
@@ -988,22 +1011,50 @@ LINK_K, LINK_TOL = 3.0, 30e-6           # R8c.7 item 5
 CHECK_TOL_STATED = 0.02                 # part check of an anchor or sum against its stated value (R6.6 item 3a)
 CHECK_TOL_LOOSE = 0.2                   # [J, ocal_run] coverage parts (leads add to 1 / 10 ohm) and the capacitor
 CHECK_TRIES = 3
-APPROVED_H = 78.0                       # D31 (owner 2026-11-29)
-STOP_FACTOR = 1.1                       # D32: stop when the estimate exceeds the approved time by more than 10 %
-RECHECK_INSERTIONS = 3                  # the time check after the first three insertions (R8c.5a item 3)
-RAISE_STEPS = (6, 9, 12, 18)            # windows the noise re-check tries (R8c.5a item 2)
-T_STEP, T_LOCK, T_WIN = 0.03, 0.76, 1.05    # E14 cadence (R8c.10); replaced by the run's own logged times
+T_WIN = 1.05                            # E14 window time (R8c.10); replaced by the run's own logged times
 VOC, RSRC, I0_100 = 1756.6, 113.7, 825.0    # the divider of R8b.1 for parts not read yet (p5_full.py, labelled there)
+# revision 10c (R10c.12 item 1)
+SURVEY_REP = 24                         # repeat subset per part and frequency, min(n, 24) points (R10c.3 item 3)
+G1_MIN = 15                             # contrasts and within-lock pairs per (part, frequency, component) (G1)
+SPACING_S = 10.0                        # two locks of one point at least 10 s apart (R10c.6 item 1)
+BLOCK_S = 300.0                         # a stay is cut into blocks of at most 300 s (R10c.4 item 3)
+BOTTOM_A = 625.0                        # the bottom step's amplitude (R10c.3 item 5)
+BOTTOM_CODES = (('V', 7), ('I', 7), ('I', 3))
+DRIFT_N = 16                            # the end 1K's drift set per frequency (R10c.7 item 1)
+DRIFT_PER_CELL = 2                      # at most two drift points per cell (R10c.7 item 1)
+TOPUPS = 2                              # G-P top-ups per part and frequency (R10c.6 item 3)
+TERM_TRIES = 3                          # autoranged terminal attempts of t_auto (R10c.6 item 7)
+RUNAWAY_S = 3600.0                      # the runaway guard's margin (R10c.5, D44)
+FI_CAP_S = 86400.0                      # P's cap of meter time per frequency (R10c.5)
+T_LOCK_FI = {0: 1.309, 1: 1.413, 2: 1.434}    # lock cost base + restart (R10c.11) before the run's own cadence
+T_LOCK_OTHER = 1.434                    # 60 Hz, 10 kHz, 100 kHz until their own cadence exists (R10c.12 item 1)
+T_STEADY = 17.0                         # STEADY per frequency change under bias, fact 28's bound (R10.7)
+PART_CHANGE_S = (15.0, 60.0)            # one part change (R10c.5 item 4)
+TARGETS = {'rms': 100e-6, 'max': 333e-6, 'q': 0.99}   # P's limits: 0.99 quantiles of the in-band rms and of the
+                                                      # grid max (R10b.3 item 1, D50)
+PROMPT_GO = ('GO starts round 2 now; STOP stops here, the state is kept: resume later with python3 -I '
+             'tools/ocal_run.py OUTDIR --resume STATE [--fi LIST]')
 
 
 class Stopped(Aborted):
-    """A deliberate stop for the owner (D32 time, H1 heating, the warm-up or the link check): the restore
-    has run; the insertion files and the state file stay, and --resume STATE continues."""
+    """A deliberate stop for the owner (H1 heating, the warm-up, the link check, G-P with the targets unmet): the
+    restore has run; the insertion files and the state file stay, and --resume STATE continues."""
+
+
+class PlanStop(Stopped):
+    """STOP at the plan point or at a runaway prompt (R10c.5): the state is kept with round 2 next; the command
+    line exits with status 3."""
+
+
+def status_of(exc):
+    """The command line's exit status of a run that raised exc: 3 stopped at the plan point, else 1."""
+    return 3 if isinstance(exc, PlanStop) else 1
 
 
 class Part8(object):
     """A part of the sweep run: kind 'anchor' (value ohm, uncertainty), 'coverage' (role by value),
-    'sum' (sum_of two singles), 'capacitor' (value farad), 'short' / 'open' (insertion 0 / 1)."""
+    'sum' (sum_of two singles), 'capacitor' (value farad), 'short' / 'open' (insertion 0 / 1); the end 1K
+    is an anchor with insertion 'end'; kind 'decision' is the GO / STOP question of the plan point."""
 
     def __init__(self, name, kind, value=None, uncertainty=0.001, sum_of=None, where='', insertion=0):
         self.name, self.kind, self.value, self.uncertainty = name, kind, value, uncertainty
@@ -1015,9 +1066,12 @@ class Part8(object):
             return 'short bar (insertion %d)' % self.insertion
         if self.kind == 'open':
             return 'open terminals'
+        if self.kind == 'decision':
+            return self.name
         if self.kind == 'capacitor':
             return '%s (%g F)' % (self.name, self.value)
-        return '%s (%g ohm%s)' % (self.name, self.value, ', %s + %s' % tuple(self.sum_of) if self.sum_of else '')
+        return '%s (%g ohm%s%s)' % (self.name, self.value, ', %s + %s' % tuple(self.sum_of) if self.sum_of else '',
+                                    ', again at the end' if self.insertion == 'end' else '')
 
     def single(self):
         return self.kind in ('anchor', 'coverage')
@@ -1027,10 +1081,14 @@ class Part8(object):
                 'sum_of': self.sum_of, 'insertion': self.insertion, 'role': self.role}
 
 
+DECISION = Part8('plan point: GO or STOP', 'decision')
+
+
 def order_parts(parts):
-    """The insertion order of R8.3 [8c S14] / R8c.12: the 1K (the anchor nearest 1 kohm), 1R, 10R (0R1),
-    then the other anchors by value, 1M, 10M, the sums, the capacitors, the terminals (short, open,
-    short). Refuses (ValueError) without the 1 ohm, 10 ohm, 1 Mohm or 10 Mohm part (R8c.1 item 6)."""
+    """The insertion order of R10c.2 item 2: the 1K (the anchor nearest 1 kohm), 1R, 10R (0R1), then the other
+    anchors by value, 1M, 10M, the sums, the capacitors, the terminals (short, open, short), and the 1K again
+    at the end (kind 'anchor', insertion 'end', R10c.7). Refuses (ValueError) without the 1 ohm, 10 ohm,
+    1 Mohm or 10 Mohm part (R8c.1 item 6; the 10M kept, D53 b)."""
     anchors = sorted([p for p in parts if p.kind == 'anchor'], key=lambda p: p.value)
     cov = {p.role: p for p in parts if p.kind == 'coverage'}
     if not anchors:
@@ -1040,7 +1098,7 @@ def order_parts(parts):
     missing = [r for r in ('1R', '10R', '1M', '10M') if r not in cov]
     if missing:
         raise ValueError('the coverage parts %s are missing: no other part produces their nodes (R8c.1 item 6, '
-                         'OWN_CAL_DESIGN D30)' % ', '.join(missing))
+                         'OWN_CAL_DESIGN D30, D53 b)' % ', '.join(missing))
     if len([p for p in parts if p.kind == 'coverage']) != len(cov):
         raise ValueError('two coverage parts of one role')
     first = min(anchors, key=lambda p: abs(math.log10(p.value / 1000.0)))
@@ -1048,6 +1106,7 @@ def order_parts(parts):
     out += [p for p in anchors if p is not first] + [cov[r] for r in ('1M', '10M')]
     out += [p for p in parts if p.kind == 'sum'] + [p for p in parts if p.kind == 'capacitor']
     out += [Part8('short', 'short', insertion=0), Part8('open', 'open'), Part8('short', 'short', insertion=1)]
+    out.append(Part8(first.name, 'anchor', first.value, first.uncertainty, where=first.where, insertion='end'))
     return out
 
 
@@ -1063,13 +1122,13 @@ def shortfall_estimate(parts):
 
 
 def pair_c8s(part, auto_c8):
-    """The (part, c8) pairs of a part (R8.3 item 2 [8b], R8b.2 item 3): an anchor from c8 0 to its
-    autoranged c8 + 1; 1R / 10R / 0R1 c8 0; 1M c8 0 and 3; 10M c8 0; sums and capacitors their
-    autoranged c8."""
+    """The (part, c8) pairs of a part (R8.3 item 2 [8b], R8b.2 item 3, R10c.12 item 2): an anchor from c8 0 to
+    its autoranged c8 + 1; 1R / 10R / 0R1 c8 0; 1M c8 0 and 3; 10M c8 3 (D53 b: at c8 0 its I0 is 17.63 / 1000
+    counts per volt, no in-band point, `g1_tenmeg.out`); sums and capacitors their autoranged c8."""
     if part.kind == 'anchor':
         return list(range(0, min(3, auto_c8 + 1) + 1))
     if part.kind == 'coverage':
-        return {'1R': [0], '10R': [0], '0R1': [0], '1M': [0, 3], '10M': [0]}[part.role]
+        return {'1R': [0], '10R': [0], '0R1': [0], '1M': [0, 3], '10M': [3]}[part.role]
     return [auto_c8]
 
 
@@ -1117,7 +1176,7 @@ def step_cells(v0, i0, a, n0):
     return cells
 
 
-MIN_DRIVES = 2     # [J, ocal_run] a cell is locked when the ladder reads it at 2 or more drives: its free
+MIN_DRIVES = 2     # [J, ocal_run] a cell is planned when the ladder reads it at 2 or more drives: its free
                    # constant then leaves a contrast for the nodes (p5_full.py used 3; with 3 the cell of
                    # V6 / V7 below 77.5 counts from the 1R at 0.05 / 0.063 V is dropped and its node is not
                    # identified in stage 1)
@@ -1145,7 +1204,7 @@ def targeted_plan(cands, n0):
     channel is then in band, nearest the target: {(ch, code, 'top' | 'floor'): (pair, drive, (c5, c6))}.
     The partner code is that of the pair's ladder cell with the code at the nearest ladder drive when
     that partner is in band at the targeted drive (so the step shares the cell's constant), else the
-    in-band code nearest the band middle."""
+    in-band code nearest the band middle. The run reads the 'top' entries (R10c.3 item 5)."""
     lo, hi = ocal_fit.BAND8
     mid = math.sqrt(lo * hi)
     plans = {pair: plan_pair(v0, i0, n0) for pair, (v0, i0) in cands.items()}
@@ -1202,19 +1261,208 @@ def bisect_plan(cands):
     return out
 
 
-class Plan8(object):
-    """The sweep run's plan: parts (Part8, the insertion order), fis, windows, approved hours, and the
-    timing parameters the base Collector's terminal pass reads (levels, n_terminal, ...)."""
+def pkey(p, bias=0):
+    """The point of a lock: (fi, bias, part, c8, c5, c6, drive rounded to 1e-9 V)."""
+    return (p['fi'], bias, p['part'], p['c8'], p['c5'], p['c6'], round(p['drive'], 9))
 
-    def __init__(self, parts, fis=(0, 1, 2, 3, 4, 5), windows=WINDOWS, approved_h=APPROVED_H, speed=0, bias=True,
-                 poll=0.1, keepalive=5.0, t_auto=10.0, t_cell=3.0, t_term=3.0, n_terminal=8, max_term=16,
-                 keep_min=300.0, every_measure=5, set_tries=3, set_wait=0.5, levels=(0, 1, 2), check_fi=2):
+
+def _stratified(pts, m):
+    """The repeat subset (R10c.3 item 3): m points of pts, first one at every drive of the part's in-band ladder
+    (lowest drive first), then one at a time from the cells with the fewest points chosen so far; ties by the
+    cell's survey points (fewer first), then drive, c8, c5, c6 [J: the subset spreads over drives first, then
+    over cells]."""
+    if m <= 0:
+        return []
+    cell = lambda p: (p['c8'], p['c5'], p['c6'])
+    total = {}
+    for p in pts:
+        total[cell(p)] = total.get(cell(p), 0) + 1
+    taken = {}
+    chosen = []
+
+    def best(cs):
+        return min(cs, key=lambda p: (taken.get(cell(p), 0), total[cell(p)], p['drive'], p['c8'], p['c5'], p['c6']))
+    for d in sorted({p['drive'] for p in pts}):
+        if len(chosen) >= m:
+            break
+        p = best([q for q in pts if q['drive'] == d])
+        chosen.append(p)
+        taken[cell(p)] = taken.get(cell(p), 0) + 1
+    rest = [p for p in pts if p not in chosen]
+    while len(chosen) < m and rest:
+        p = best(rest)
+        rest.remove(p)
+        chosen.append(p)
+        taken[cell(p)] = taken.get(cell(p), 0) + 1
+    return chosen
+
+
+def bottom_plan(cands):
+    """The bottom steps (R10c.3 item 5): per code-channel of BOTTOM_CODES the drive putting that channel at
+    BOTTOM_A with the other channel in band (its code nearest the band middle), on the pair of cands
+    {pair: (V0, I0)} that reaches it within DRIVE_MIN .. DRIVE_MAX: {(ch, code): (pair, drive, (c5, c6))}.
+    I7 only on c8 3 and I3 only on c8 0, where steady normal readings reach the bottom of the band (R10c.9
+    item 2: I7 has no step up on c8 3, the ADC3 hold at (0, 3)). Every candidate costs one lock, so of the
+    pairs that reach it the one at the lowest drive is taken [J], ties by pair."""
+    lo, hi = ocal_fit.BAND8
+    mid = math.sqrt(lo * hi)
+    out = {}
+    for ch, code in BOTTOM_CODES:
+        best = None
+        for pair, (v0, i0) in sorted(cands.items()):
+            if (ch, code) == ('I', 7) and pair[1] != 3 or (ch, code) == ('I', 3) and pair[1] != 0:
+                continue
+            x0, o0 = (v0, i0) if ch == 'V' else (i0, v0)
+            a = BOTTOM_A / (x0 * 2 ** code)
+            if not DRIVE_MIN <= a <= DRIVE_MAX:
+                continue
+            other = [oc for oc in range(8) if lo <= o0 * a * 2 ** oc <= hi]
+            if not other:
+                continue
+            oc = min(other, key=lambda k: abs(math.log(o0 * a * 2 ** k / mid)))
+            cell = (code, oc) if ch == 'V' else (oc, code)
+            if best is None or (a, pair) < best[0]:
+                best = ((a, pair), pair, a, cell)
+        if best is not None:
+            out[(ch, code)] = best[1:]
+    return out
+
+
+def survey_points(part, fi, cands, n0):
+    """Round 1's survey of one part at fi (R10c.3 items 2, 3, 5). cands {pair: (V0, I0)}: the part's pairs
+    from its own autoranged record (per_volt) and, for the bottom steps' choice, the pairs of the parts still
+    to come in round 1 (divider estimates). Returns {'points': every (pair, drive, cell) of plan_pair with both
+    predicted amplitudes in BAND8 (kind 'ladder'), 'bottom': the bottom steps bottom_plan assigns to this part
+    (kind 'floor', with their code), 'repeat': the repeat subset's keys (min(n, SURVEY_REP) points,
+    _stratified), 'third': the keys read a third time (G1_MIN - n of the repeat subset when n < G1_MIN)}."""
+    lo, hi = ocal_fit.BAND8
+    pts = []
+    for pair in sorted(p for p in cands if p[0] == part.name):
+        v0, i0 = cands[pair]
+        pp = plan_pair(v0, i0, n0)
+        for k in sorted(pp):
+            a = LADDER[k]
+            for (c5, c6) in pp[k]:
+                av, ai = v0 * a * 2 ** c5, i0 * a * 2 ** c6
+                if lo <= av <= hi and lo <= ai <= hi:
+                    pts.append({'fi': fi, 'part': part.name, 'c8': pair[1], 'c5': c5, 'c6': c6, 'drive': a,
+                                'kind': 'ladder', 'av': av, 'ai': ai})
+    bottom = []
+    for (ch, code), (pair, a, (c5, c6)) in sorted(bottom_plan(cands).items()):
+        if pair[0] == part.name:
+            v0, i0 = cands[pair]
+            bottom.append({'fi': fi, 'part': part.name, 'c8': pair[1], 'c5': c5, 'c6': c6, 'drive': a,
+                           'kind': 'floor', 'code': '%s%d' % (ch, code), 'av': v0 * a * 2 ** c5,
+                           'ai': i0 * a * 2 ** c6})
+    n = len(pts)
+    rep = _stratified(pts, min(n, SURVEY_REP))
+    third = rep[:max(0, min(len(rep), G1_MIN - n))]
+    return {'points': pts, 'bottom': bottom, 'repeat': [list(pkey(p)) for p in rep],
+            'third': [list(pkey(p)) for p in third]}
+
+
+def lock_order(locks, rng, spacing):
+    """R10c.6 item 1: the locks (dicts with fi, part, c8, c5, c6, drive and t_est, the estimated seconds of the
+    lock) in a random order (rng.shuffle), then two locks of one point at least `spacing` s apart by the
+    estimated times: a lock that would break the spacing moves later; when none of the rest keeps it, the one
+    whose point became free first comes next (the collector waits for it, _run_queue)."""
+    pend = list(locks)
+    rng.shuffle(pend)
+    out, t, last = [], 0.0, {}
+    while pend:
+        pick = None
+        for j, lk in enumerate(pend):
+            e = last.get(pkey(lk, lk.get('bias', 0)))
+            if e is None or t - e >= spacing:
+                pick = j
+                break
+        if pick is None:
+            pick = min(range(len(pend)), key=lambda j: (last[pkey(pend[j], pend[j].get('bias', 0))], j))
+            t = last[pkey(pend[pick], pend[pick].get('bias', 0))] + spacing
+        lk = pend.pop(pick)
+        out.append(lk)
+        t += lk.get('t_est', T_WIN)
+        last[pkey(lk, lk.get('bias', 0))] = t
+    return out
+
+
+def drift_set(points, n):
+    """The end 1K's drift set at one frequency (R10c.7 item 1): of points (dicts with c8, c5, c6, drive, var:
+    the predicted lock variance) the n with the smallest var, at most DRIFT_PER_CELL per cell (c8, c6, c5);
+    ties by drive and codes."""
+    out, per = [], {}
+    for p in sorted(points, key=lambda p: (p['var'], p['drive'], p['c8'], p['c5'], p['c6'])):
+        c = (p['c8'], p['c6'], p['c5'])
+        if per.get(c, 0) >= DRIFT_PER_CELL:
+            continue
+        per[c] = per.get(c, 0) + 1
+        out.append(p)
+        if len(out) >= n:
+            break
+    return out
+
+
+def seed_of(stamp):
+    """The run's seed from its stamp (R10c.6 item 1): the first 64 bits of SHA-256(stamp)."""
+    return int(hashlib.sha256(stamp.encode()).hexdigest()[:16], 16)
+
+
+def _median(xs):
+    s = sorted(xs)
+    n = len(s)
+    return s[n // 2] if n % 2 else 0.5 * (s[n // 2 - 1] + s[n // 2])
+
+
+def _norm_locks(lst):
+    """P's lock list as the collector's lock dicts (part, c8, c5, c6, drive, w, kind)."""
+    return [{'part': str(d['part']), 'c8': int(d['c8']), 'c5': int(d['c5']), 'c6': int(d['c6']),
+             'drive': float(d['drive']), 'w': int(d['w']), 'kind': str(d.get('kind', 'ladder'))} for d in lst or []]
+
+
+def _gp_rows(gps):
+    """G-P scales {(fi, part): {comp: s}} as the RUNFILE's gp_scale rows [{fi, part, mag, pha}] (R10c.8)."""
+    return [dict({'fi': fi, 'part': part}, **{c: gps[(fi, part)][c] for c in ocal_fit.COMPS})
+            for (fi, part) in sorted(gps)]
+
+
+def power_source():
+    """The host's power source (R10c.6 item 8): macOS `pmset -g batt` ("Now drawing from '...'", as
+    scratchpad/q3f/probe.py), Linux /sys/class/power_supply/*/online, else 'unknown'."""
+    import glob
+    import subprocess
+    if sys.platform == 'darwin':
+        try:
+            out = subprocess.run(['pmset', '-g', 'batt'], capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.SubprocessError) as e:
+            return 'unknown (%s)' % e
+        m = re.search(r"Now drawing from '([^']+)'", out)
+        return m.group(1) if m else 'unknown'
+    paths = sorted(glob.glob('/sys/class/power_supply/*/online'))
+    if not paths:
+        return 'unknown'
+    vals = []
+    for p in paths:
+        try:
+            with open(p) as fh:
+                vals.append('%s online %s' % (os.path.basename(os.path.dirname(p)), fh.read().strip()))
+        except OSError as e:
+            vals.append('%s: %s' % (p, e))
+    return ', '.join(vals)
+
+
+class Plan8(object):
+    """The run's plan: parts (Part8, the insertion order of R10c.2 with the end 1K last), fis, speed, bias,
+    and the timing parameters the terminal pass reads (levels, n_terminal, ...)."""
+
+    def __init__(self, parts, fis=(0, 1, 2, 3, 4, 5), speed=0, bias=True, poll=0.1, keepalive=5.0, t_auto=10.0,
+                 t_cell=3.0, t_term=3.0, n_terminal=8, max_term=16, keep_min=300.0, every_measure=5, set_tries=3,
+                 set_wait=0.5, levels=(0, 1, 2), check_fi=2):
         self.parts = order_parts(parts)
-        self.fis, self.windows, self.approved_h, self.speed, self.bias = tuple(fis), windows, approved_h, speed, bias
+        self.fis, self.speed, self.bias = tuple(fis), speed, bias
         self.poll, self.keepalive, self.t_auto, self.t_cell, self.t_term = poll, keepalive, t_auto, t_cell, t_term
         self.n_terminal, self.max_term, self.keep_min, self.every_measure = n_terminal, max_term, keep_min, every_measure
         self.set_tries, self.set_wait, self.levels, self.check_fi = set_tries, set_wait, tuple(levels), check_fi
-        names = [p.name for p in self.parts if p.kind not in ('short', 'open')]
+        names = [p.name for p in self.parts if p.kind not in ('short', 'open') and p.insertion != 'end']
         if len(set(names)) != len(names) or any(n in ('short', 'open') or not n for n in names):
             raise ValueError('part names unique, not empty, not short / open')
         byname = {p.name: p for p in self.parts}
@@ -1229,18 +1477,30 @@ class Plan8(object):
                 raise ValueError('%s: uncertainty finite > 0' % p.name)
         if not self.fis or not set(self.fis) <= set(range(6)) or check_fi not in self.fis:
             raise ValueError('fi 0..5, the check frequency among them')
-        if windows < 1 or speed not in (0, 1, 2):
-            raise ValueError('windows >= 1, speed 0..2')
+        if speed not in (0, 1, 2):
+            raise ValueError('speed 0..2')
+
+    def round1(self):
+        """Round 1's insertions: every part but the end 1K (R10c.2 item 2)."""
+        return [p for p in self.parts if p.insertion != 'end']
 
     def singles(self):
-        return [p for p in self.parts if p.single()]
+        return [p for p in self.round1() if p.single()]
+
+    def end_part(self):
+        return self.parts[-1]
+
+    def bias_part(self, p):
+        """The parts of the bias pass: the anchors and the 1M (R10c.6 item 3, R10a.4 item 6)."""
+        return self.bias and (p.kind == 'anchor' or p.role == '1M')
 
     def as_dict(self):
         """The plan definition (its SHA-256 names it in the state file)."""
-        return {'parts': [p.as_dict() for p in self.parts], 'fis': list(self.fis), 'windows': self.windows,
-                'sweeps': list(SWEEP_DIRS), 'ladder': list(LADDER), 'speed': self.speed, 'bias': self.bias,
-                'levels': list(self.levels), 'n_terminal': self.n_terminal, 'band': list(ocal_fit.BAND8),
-                'check_fi': self.check_fi}
+        return {'parts': [p.as_dict() for p in self.parts], 'fis': list(self.fis), 'ladder': list(LADDER),
+                'speed': self.speed, 'bias': self.bias, 'levels': list(self.levels), 'n_terminal': self.n_terminal,
+                'band': list(ocal_fit.BAND8), 'check_fi': self.check_fi, 'survey_rep': SURVEY_REP, 'g1_min': G1_MIN,
+                'spacing_s': SPACING_S, 'bottom_a': BOTTOM_A, 'drift_n': DRIFT_N, 'topups': TOPUPS,
+                'term_tries': TERM_TRIES, 'targets': dict(TARGETS), 'fi_cap_s': FI_CAP_S}
 
     def digest(self):
         return hashlib.sha256(json.dumps(self.as_dict(), sort_keys=True).encode()).hexdigest()
@@ -1294,8 +1554,10 @@ def trend_fit(ts, ys, alpha=None):
 
 
 def entry8(rec, meta):
-    """The RUNFILE window (revision 8) of a kept record; meta: fi, bias, part, kind, lock, step, sweep,
-    epoch, dir, drive, round, t (and insertion for a terminal window)."""
+    """The RUNFILE window of a kept record; meta: fi, bias, part, kind, lock, step, sweep, epoch, dir, drive,
+    round, t, and since revision 10c pass ('N' survey, 'L' level, 'B' bias, 'S' sums, 'D' drift), stay, block
+    (the 300 s piece of the stay), ins (the insertion's index), code (a bottom step) (and insertion for a
+    terminal window)."""
     d = dict(meta)
     d.update({'c5': rec.c5, 'c6': rec.c6, 'c8': rec.c8, 'window': rec.window, 'n': rec.n, 'class': rec.klass,
               'ref_i': rec.ref_i, 'flags': rec.flags, 'znom_re': rec.z_re, 'znom_im': rec.z_im, 'a_v': rec.a_v,
@@ -1304,7 +1566,7 @@ def entry8(rec, meta):
 
 
 def judge8(rec, fi, level_bits, bias_bits, codes, drive_bits):
-    """'kept' or 'rejected: ...' for a sweep window: frequency, level and bias bits, codes, N >= 3,
+    """'kept' or 'rejected: ...' for a locked window: frequency, level and bias bits, codes, N >= 3,
     finite values, amplitudes > 0, Z_nom != 0, flags 0, class 1 (resolved), test amplitude bits = the
     OCAL_LEVEL sent (7a S5)."""
     why = []
@@ -1332,18 +1594,11 @@ def judge8(rec, fi, level_bits, bias_bits, codes, drive_bits):
     return 'rejected: ' + '; '.join(why) if why else 'kept'
 
 
-class _WinLock(object):
-    """A lock of collected windows in the shape ocal_fit.noise_floors reads (c5, c6, wins)."""
-
-    def __init__(self, c5, c6, wins):
-        self.c5, self.c6, self.wins = c5, c6, wins
-
-
 class SweepCollector(Collector):
-    """The revision-8 run on top of the Collector's transport, guards, check, backup and restore:
-    run8(outdir, stamp) for a new run, resume_check(outdir, state) then run8(outdir, stamp, state) to
-    continue one. The core uses no input(), no time and no serial port (meter, clock, prompt and log
-    passed in)."""
+    """The calibration run of revision 10c on top of the Collector's transport, guards, check, backup and
+    restore: run8(outdir, stamp) for a new run, resume_check(outdir, state) then run8(outdir, stamp, state) to
+    continue one. The core uses no input(), no time and no serial port (meter, clock, prompt and log passed in;
+    out(text) prints, power() names the host's power source)."""
 
     def check(self, outdir):
         """Collector.check, and capability bits 28 (OCAL_LEVEL) and 29 (section 6, the class byte's bit 1)
@@ -1354,29 +1609,56 @@ class SweepCollector(Collector):
                 raise Refused('capability bit %d (%s) clear: firmware %s' % (bit, what, info.firmware))
         return info, st
 
-    def __init__(self, meter, clock, prompt, log, plan, note='', unix_time=0, shield=None, remeasure=None):
+    def __init__(self, meter, clock, prompt, log, plan, note='', unix_time=0, shield=None, remeasure=None,
+                 out=None, power=None, fi_list=None):
         Collector.__init__(self, meter, clock, prompt, log, plan, note=note, unix_time=unix_time, shield=shield)
+        self.out = out
+        self.power = power or (lambda: 'unknown')
+        self.fi_list = list(fi_list) if fi_list is not None else None
+        self.printed = []
         self.wins8 = []                  # RUNFILE windows of the insertion in hand
         self.autos8 = []
-        self.raised = {}                 # (fi, c5, c6) -> windows (the noise re-check)
-        self.noise = {}                  # fi -> {'n0': {...}, 'kappa2': ...}
-        self.clip_max = {}               # (fi, bias, part, c8) -> highest ladder index the sweeps take
+        self.lock_id = self.step_id = self.epoch = self.stay = 0
+        self.stay_t0 = 0.0
+        self.ins_idx = 0
+        self.round = 0                   # the re-measurement round (0: the run itself)
+        self.seed = 0
+        self.cadence = {}                # 'fi,bias' -> {'lock': [s], 'win': [s]} (all insertions)
+        self.cad_ins = {}                # the same, this insertion's
+        self.limits = {}                 # (fi, bias, part, c8, c5, c6) -> lowest overloaded or clipped drive
         self.clip_ref = {}               # (fi, bias, part, c8, ch, code) -> reference sigma^2
-        self.lock_id = self.step_id = self.epoch = 0
-        self.round = 0
-        self.cadence = {'lock': [], 'win': []}
-        self.stops = []
-        self.h1 = []
+        self.last_end = {}               # pkey -> clock time the point's last lock ended (spacing)
+        self.cur = None                  # (cell, drive) while locked by _transition
+        self.stops, self.h1, self.lost, self.overloads, self.clipped = [], [], [], [], []
+        self.term_unsteady, self.gp, self.gp_failed = [], [], []
+        self.gp_scale_now = {}           # (fi, part) -> {comp: G-P scale} set in the insertion in hand (R10c.8)
+        self.gp_rest = []                # the round-2 parts after the one in hand (G-P's re-plan, R10c.8)
+        self.survey_meta = {}            # fi -> repeat / third keys of the part in hand
+        self.survey_by_part = {}         # part -> {fi: survey meta} (round 1)
+        self.bottom_now = []             # the bottom steps planned in the insertion in hand
+        self.bottoms = {}                # fi -> bottom step points (all insertions)
+        self.power_now = None
         self.remeasure = remeasure or []
         self.remeasured = set()
         self.bias_changed = False
-        self.stopped = False
+        self.stopped = None
         self.state = None
         self.active = None
         self.bias_limit = BIAS_LIMIT_DEFAULT
         self.read8 = {}                  # (part, fi) -> (V0, I0, autoranged c8) at bias 0
+        self.prechecked = None           # the part the warm-up left in the clips (its part check done)
+        self.plan_doc = None             # <base>-plan.json
+        self.r2locks, self.r2bias = {}, {}
+        self.seen_cells = None
 
-    # -- the plan of one frequency ----------------------------------------------------------------
+    # -- output ------------------------------------------------------------------------------------
+    def _say(self, text):
+        self.printed.append(text)
+        self._log(event='say', text=text)
+        if self.out is not None:
+            self.out(text)
+
+    # -- candidates ----------------------------------------------------------------------------------
     def cands(self, fi):
         """{pair: (V0, I0)} of every single part at fi: from its autoranged record when read, else the
         divider of R8b.1 (its c8 by the decade of the value)."""
@@ -1393,91 +1675,6 @@ class SweepCollector(Collector):
                     out[(p.name, c8)] = per_volt_pred(p.value, c8)
         return out
 
-    def n0_of(self, fi):
-        return self.noise.get(fi, {}).get('n0', {})
-
-    def wins_for(self, fi, cell):
-        return self.raised.get((fi,) + tuple(cell), self.plan.windows)
-
-    def plan_locks(self, fi):
-        """[ocal_fit.PlanLock] of the whole fi (every single part, 4 sweeps, bias 0) for the planner."""
-        n0 = self.n0_of(fi)
-        locks = []
-        sid = 0
-        for pair, (v0, i0) in sorted(self.cands(fi).items()):
-            pp = plan_pair(v0, i0, n0)
-            for r, d in enumerate(SWEEP_DIRS):
-                for k in sorted(pp):
-                    sid += 1
-                    a = LADDER[k]
-                    for (c5, c6) in pp[k]:
-                        locks.append(ocal_fit.PlanLock(fi=fi, bias=0, part=pair[0], kind='ladder', c8=pair[1], c5=c5,
-                                                       c6=c6, step=sid, sweep=r, dir=d, drive=a, av=v0 * a * 2 ** c5,
-                                                       ai=i0 * a * 2 ** c6, w=self.wins_for(fi, (c5, c6)),
-                                                       lock=len(locks)))
-        return locks
-
-    def plan_time(self):
-        """Estimated meter time (s) of every single part's sweeps (bias 0 and, when planned, 0.5 V) with
-        the windows in force, at the run's own cadence (the median lock overhead and window time logged
-        so far; E14's before any lock)."""
-        tl = sorted(self.cadence['lock'])[len(self.cadence['lock']) // 2] if self.cadence['lock'] else T_LOCK
-        tw = sorted(self.cadence['win'])[len(self.cadence['win']) // 2] if self.cadence['win'] else T_WIN
-        total = 0.0
-        for fi in self.plan.fis:
-            for pair, (v0, i0) in sorted(self.cands(fi).items()):
-                pp = plan_pair(v0, i0, self.n0_of(fi))
-                one = sum(T_STEP + sum(tl + tw * self.wins_for(fi, c) for c in cells) for cells in pp.values())
-                total += one * len(SWEEP_DIRS) * (2 if self.plan.bias else 1)
-        return total
-
-    def planner(self, fi):
-        """The noise re-check (R8c.5a item 3) at fi with the noise read so far: the cells predicted to
-        fail G4 / G4b get the windows the planner needs (6, 9, 12, 18) from the next sweep on."""
-        nz = self.noise.get(fi, {})
-        k2 = nz.get('kappa2', ocal_fit.KAPPA_PLAN ** 2)
-        anchors = {p.name: p.uncertainty for p in self.plan.parts if p.kind == 'anchor'}
-        locks = self.plan_locks(fi)
-        if not locks:
-            return {'fi': fi, 'locks': 0}
-        res = ocal_fit.planner_check(locks, anchors, k2, n0=nz.get('n0', {}))
-        bad = set(res['failing_cells']) | {(x['cell'][2], x['cell'][1]) for x in res['failing_nodes']}
-        out = {'fi': fi, 'kappa2': k2, 'locks': len(locks), 'failing': sorted(bad), 'raised': None}
-        if bad:
-            still = bad
-            for w in RAISE_STEPS:
-                for c in bad:
-                    self.raised[(fi,) + c] = max(w, self.raised.get((fi,) + c, 0))
-                r2 = ocal_fit.planner_check(self.plan_locks(fi), anchors, k2, n0=nz.get('n0', {}))
-                still = (set(r2['failing_cells']) | {(x['cell'][2], x['cell'][1]) for x in r2['failing_nodes']}) & bad
-                out['raised'] = w
-                if not still:
-                    break
-            out['still_failing'] = sorted(still)
-        self._log(event='planner', **out)
-        return out
-
-    def noise_update(self, fi):
-        """n0 per code (s2 = n0 + h A^2 on the bias-0 windows read at fi so far) and kappa^2 (the
-        within-lock spread over the window formula with that n0) (R8c.5a item 3)."""
-        locks = {}
-        for w in self.all_windows():
-            if w['fi'] == fi and w['bias'] == 0 and w['kind'] in ocal_fit.STAGE1_KINDS:
-                locks.setdefault(w['lock'], []).append(w)
-        n0 = ocal_fit.noise_floors([_WinLock(v[0]['c5'], v[0]['c6'], v) for v in locks.values()])
-        num = den = 0.0
-        for v in locks.values():
-            if len(v) < 2:
-                continue
-            ys = [ocal_fit.window_y(w)[0] for w in v]
-            m = sum(ys) / len(ys)
-            pv = sum(ocal_fit.plan_var(w['c5'], w['c6'], w['a_v'], w['a_i'], n0, w['n']) for w in v) / len(v)
-            num += sum((y - m) ** 2 for y in ys) / pv
-            den += len(v) - 1
-        self.noise[fi] = {'n0': n0, 'kappa2': num / den if den else ocal_fit.KAPPA_PLAN ** 2}
-        self._log(event='noise', fi=fi, kappa2=self.noise[fi]['kappa2'], n0={'%s%d' % k: v for k, v in n0.items()})
-        return self.noise[fi]
-
     def all_windows(self):
         prior = []
         if self.state:
@@ -1485,7 +1682,27 @@ class SweepCollector(Collector):
                 prior += ins.get('_windows', [])
         return prior + self.wins8
 
+    def _cad(self, fi, bias=0):
+        """(lock, window) seconds at (fi, bias): the medians of the run's own logged times (a lock from its
+        first command to its first kept window, every lock with its restart), T_LOCK_FI / T_WIN before any;
+        under bias the bias-0 figures until bias locks are logged [J]."""
+        c = self.cadence.get('%d,%d' % (fi, bias)) or (self.cadence.get('%d,0' % fi) if bias else None) or {}
+        tl = _median(c['lock']) if c.get('lock') else T_LOCK_FI.get(fi, T_LOCK_OTHER)
+        tw = _median(c['win']) if c.get('win') else T_WIN
+        return tl, tw
+
     # -- transport helpers ---------------------------------------------------------------------------
+    def _rec(self, cmd, d):
+        rec, hx = Collector._rec(self, cmd, d)
+        if self.seen_cells is not None:
+            self.seen_cells.append(cell_of(rec))
+        return rec, hx
+
+    def _release(self, check=True):
+        r = Collector._release(self, check)
+        self.cur = None
+        return r
+
     def _olevel(self, v):
         st, d = self.m.request(C['OCAL_LEVEL'], struct.pack('<f', v))
         self._log(cmd='OCAL_LEVEL', volts=v, status=st)
@@ -1495,13 +1712,14 @@ class SweepCollector(Collector):
 
     def _windows(self, cell, w, ref, drive, fi, li, bias, limit=None):
         """The w kept windows of a lock after ref (R5.6 carry-over rule; 7a S5: the test amplitude bits
-        equal the drive sent): (kept records, their clock times, flagged records). The overload record
-        of the locked cell (N 0, flags bit 1; revision 18a B4) is logged 'overload', put in the flagged
-        records and ends the wait."""
+        equal the drive sent): (kept records, their clock times, flagged records, overload). The overload
+        record of the locked cell (N 0, flags bit 1; revision 18a B4) is logged 'overload', put in the
+        flagged records, sets overload and ends the wait."""
         db = f32bits(drive) if drive else 0
         lb, bb = self.lbits[li], self.bbits[bias]
         limit = limit if limit is not None else self.plan.t_cell * (w + 2)
         got, times, flagged = [], [], []
+        ovl = False
         t0 = self.clock.now()
         last, carried = ref, False
         while len(got) < w and self.clock.now() - t0 < limit:
@@ -1519,6 +1737,7 @@ class SweepCollector(Collector):
                 # ends the wait (before the carry-over skip: it is often window ref + 1)
                 self._decide('overload', rec, hx)
                 flagged.append(rec)
+                ovl = True
                 break
             if not carried and rec.window == (ref + 1) & MASK32 and rec.flags:
                 carried = True
@@ -1529,23 +1748,19 @@ class SweepCollector(Collector):
             v = judge8(rec, fi, lb, bb, cell, db)
             self._decide(v, rec, hx)
             if v == 'kept':
-                now = self.clock.now()
-                if not got:
-                    self.cadence['lock'].append(now - t0)
-                else:
-                    self.cadence['win'].append(now - times[-1])
                 got.append(rec)
-                times.append(now)
-        return got, times, flagged
+                times.append(self.clock.now())
+        return got, times, flagged, ovl
 
     def _keep8(self, recs, times, meta):
         self.lock_id += 1
         for r, t in zip(recs, times):
-            self.wins8.append(entry8(r, dict(meta, lock=self.lock_id, t=round(t, 4))))
+            self.wins8.append(entry8(r, dict(meta, lock=self.lock_id, t=round(t, 4),
+                                             block=int(max(0.0, t - self.stay_t0) // BLOCK_S))))
         return self.lock_id
 
     def _expect8(self, fi, li, bias):
-        """STATE after a block: a field the collector did not set aborts (as _expect_state, with the bias)."""
+        """STATE after a stay: a field the collector did not set aborts (as _expect_state, with the bias)."""
         s = self._state()
         bad = []
         exp = {'screen': 1, 'func': self.found['func'], 'circuit': self.found['circuit'], 'range': 0,
@@ -1563,68 +1778,199 @@ class SweepCollector(Collector):
         if bad:
             raise Aborted('changed outside the collector: ' + ', '.join(bad))
 
-    # -- one step --------------------------------------------------------------------------------------
-    def _step(self, part, c8, drive, cells, fi, bias, kind, sweep, d, clip_key=None):
-        """One OCAL_LEVEL epoch of the pair (part, c8): lock the first cell, OCAL_LEVEL drive, then every
-        cell its windows (OCAL_LOCK while locked for the next). Returns {'clip': reason or None,
-        'overload': saturation or the overload set seen, 'kept': cells kept}."""
-        li = LEVEL_WORD_BIAS if bias else LEVEL_WORD
+    # -- one lock (R10c.6 items 2, 4, 5) -----------------------------------------------------------------
+    def _transition(self, cell, drive):
+        """One OCAL_LEVEL and one OCAL_LOCK per lock (R10c.6 item 2), each lock its own measurement restart:
+        to a lower drive OCAL_LEVEL first, then OCAL_LOCK; otherwise OCAL_LOCK first, then OCAL_LEVEL, so every
+        intermediate (drive, cell) has amplitudes at or below one of the two planned ones. From released the
+        level word drives the DAC: OCAL_LOCK (0, 0, 0) first, then OCAL_LEVEL, then the cell. scratchpad/q3f/
+        probe.py parked at (c8, 0, 0); c8 0 is taken here because the I amplitude grows x 10 per c8 code (R8b.1):
+        (0, 0, 0) has the lowest gains of every channel, so at the level word it is at or below the autoranged
+        state it leaves, and at the new drive at or below that drive's cell (at or below the level word: below
+        the park at the level word) [arith]. Returns the reference window (the last answer's)."""
+        if self.cur is None or not self.locked:
+            self.ctx['route'] = 'park'
+            self._lock((0, 0, 0))
+            self._olevel(drive)
+            ref = self._lock(cell).window
+        elif drive < self.cur[1]:
+            self.ctx['route'] = 'level first'
+            self._olevel(drive)
+            ref = self._lock(cell).window
+        else:
+            self.ctx['route'] = 'lock first'
+            self._lock(cell)
+            ref = self._olevel(drive).window
+        self.cur = (tuple(cell), drive)
+        return ref
+
+    def _lock_point(self, lk, fi, bias, li, pas, sweep):
+        """One lock: the transition, then lk['w'] windows. Returns 'kept' (windows kept as one lock), 'overload'
+        (the wait ended in the locked overload record: above range, not counted), 'clip' (ADC extreme, DAC
+        clamp or sigma^2 above CLIP_SIG x the reference: not counted) or 'lost' (no window)."""
+        cell = (lk['c8'], lk['c6'], lk['c5'])
+        drive = lk['drive']
         self.step_id += 1
         self.epoch += 1
-        meta = {'fi': fi, 'bias': bias, 'part': part.name, 'kind': kind, 'step': self.step_id, 'sweep': sweep,
-                'epoch': self.epoch, 'dir': d, 'drive': drive, 'round': self.round}
-        self.ctx.update(fi=fi, bias=bias, step=kind, drive=drive, sweep=sweep)
-        out = {'clip': None, 'overload': False, 'kept': 0}
-        first = True
+        meta = {'fi': fi, 'bias': bias, 'part': lk['part'], 'kind': lk.get('kind', 'ladder'), 'step': self.step_id,
+                'sweep': sweep, 'epoch': self.epoch, 'dir': '', 'drive': drive, 'round': self.round, 'pass': pas,
+                'stay': self.stay, 'ins': self.ins_idx}
+        if lk.get('code'):
+            meta['code'] = lk['code']
+        self.ctx.update({'fi': fi, 'bias': bias, 'step': meta['kind'], 'drive': drive, 'sweep': sweep,
+                         'lock': [cell[2], cell[1], cell[0]], 'pass': pas})
+        t0 = self.clock.now()
+        ref = self._transition(cell, drive)
+        got, times, flagged, ovl = self._windows(cell, lk['w'], ref, drive, fi, li, bias)
+        where = {'part': lk['part'], 'fi': fi, 'bias': bias, 'c8': cell[0], 'c5': cell[2], 'c6': cell[1],
+                 'drive': drive, 'pass': pas}
+        if ovl:
+            self.overloads.append(where)
+            self._log(event='overload', **where)
+            return 'overload'
+        why = []
+        for r in got + flagged:
+            if max(r.adc1[0], r.adc2[0]) >= ADC_HI or min(r.adc1[1], r.adc2[1]) <= ADC_LO:
+                why.append('ADC extreme %s / %s' % (list(r.adc1[:2]), list(r.adc2[:2])))
+            if r.flags & lc1020e.RAW_DCLAMP:
+                why.append('DAC clamp')
         refs = {}
-        for (c5, c6) in cells:
-            cell = (c8, c6, c5)
-            self.ctx['lock'] = [c5, c6, c8]
-            ref = self._lock(cell).window
-            if first:
-                ref = self._olevel(drive).window
-                first = False
-            got, times, flagged = self._windows(cell, self.wins_for(fi, (c5, c6)), ref, drive, fi, li, bias)
-            if any(r.flags & 3 for r in flagged):
-                out['overload'] = True
-            if got:
-                self._keep8(got, times, meta)
-                out['kept'] += 1
-                if bias == 0:
-                    self.kept_all.setdefault(fi, set()).add(cell)
-            if clip_key is None:
+        for ch, code, attr in (('V', cell[2], 'sig2_v'), ('I', cell[1], 'sig2_i')):
+            vals = [getattr(r, attr) for r in got]
+            if not vals:
                 continue
-            # clip stop (R8.3 item 3 [8a S17]): ADC extremes, the DAC clamp, sigma^2 against the reference
-            why = []
-            for r in got + flagged:
-                if max(r.adc1[0], r.adc2[0]) >= ADC_HI or min(r.adc1[1], r.adc2[1]) <= ADC_LO:
-                    why.append('ADC extreme %s / %s' % (list(r.adc1[:2]), list(r.adc2[:2])))
-                if r.flags & lc1020e.RAW_DCLAMP:
-                    why.append('DAC clamp')
-            for ch, code, attr in (('V', c5, 'sig2_v'), ('I', c6, 'sig2_i')):
-                vals = [getattr(r, attr) for r in got]
-                if not vals:
-                    continue
-                s2 = max(vals)
-                rk = clip_key + (ch, code)
-                ref_s2 = self.clip_ref.get(rk)
-                if ref_s2 is None:
-                    refs[rk] = s2
-                elif s2 > CLIP_SIG * ref_s2:
-                    why.append('%s%d sigma^2 %.4g > %g x %.4g' % (ch, code, s2, CLIP_SIG, ref_s2))
-            if why and out['clip'] is None:
-                out['clip'] = '; '.join(why)
-        # a first reading becomes the reference at a drive <= 0.6 V, or when the step's other cells passed
-        if clip_key is not None and (drive <= CLIP_REF_DRIVE + 1e-9 or (out['clip'] is None and len(cells) > 1
-                                                                          and len(refs) < 2 * len(cells))):
+            rk = (fi, bias, lk['part'], cell[0], ch, code)
+            ref_s2 = self.clip_ref.get(rk)
+            if ref_s2 is None:
+                refs[rk] = max(vals)
+            elif max(vals) > CLIP_SIG * ref_s2:
+                why.append('%s%d sigma^2 %.4g > %g x %.4g' % (ch, code, max(vals), CLIP_SIG, ref_s2))
+        if why:
+            self.clipped.append(dict(where, why='; '.join(why)))
+            self._log(event='clip', why='; '.join(why), **where)
+            return 'clip'
+        if not got:
+            return 'lost'
+        key = '%d,%d' % (fi, bias)
+        for store in (self.cadence, self.cad_ins):
+            c = store.setdefault(key, {'lock': [], 'win': []})
+            c['lock'].append(round(times[0] - t0, 4))
+            c['win'] += [round(b - a, 4) for a, b in zip(times, times[1:])]
+        self._keep8(got, times, meta)
+        if drive <= CLIP_REF_DRIVE + 1e-9:          # a reference is taken at a drive <= 0.6 V (R8.3 item 3 [8a S17])
             for rk, s2 in refs.items():
                 self.clip_ref.setdefault(rk, s2)
-        return out
+        if bias == 0:
+            self.kept_all.setdefault(fi, set()).add(cell)
+        return 'kept'
+
+    def _idle(self, until):
+        """Wait until the clock reaches `until`; while locked an OCAL_RAW every poll keeps the lock alive."""
+        while self.clock.now() < until:
+            if self.locked:
+                self._raw()
+            self.clock.sleep(min(self.plan.poll, until - self.clock.now()))
+
+    def _replacement(self, lk, fi, bias, planned):
+        """R10c.6 item 4: the cell's next ladder drive downward, when that point is in band (predicted from the
+        pair's per-volt amplitudes) and not yet planned; else None."""
+        lower = [a for a in LADDER if a < lk['drive'] - 1e-9]
+        pv = self.cands(fi).get((lk['part'], lk['c8']))
+        if not lower or pv is None:
+            return None
+        a = lower[-1]
+        lo, hi = ocal_fit.BAND8
+        av, ai = pv[0] * a * 2 ** lk['c5'], pv[1] * a * 2 ** lk['c6']
+        new = dict(lk, drive=a, av=av, ai=ai, retried=False, replaces=lk['drive'])
+        if not (lo <= av <= hi and lo <= ai <= hi) or pkey(new, bias) in planned:
+            return None
+        return new
+
+    def _run_queue(self, locks, fi, bias, pas, sweep, tag=0):
+        """The locks of one stay (the stay already open at fi, bias): random order from the run's seed
+        (lock_order; the generator keyed by seed, insertion, fi, bias, pass, sweep and tag, so a resumed run
+        draws the orders an uninterrupted one draws), two locks of one point at least SPACING_S apart on the
+        clock (the next lock that keeps it, else a wait with the lock kept alive), the overload, clip and lost
+        rules (R10c.6 items 4, 5). Returns the number of locks counted."""
+        li = LEVEL_WORD_BIAS if bias else LEVEL_WORD
+        tl, tw = self._cad(fi, bias)
+        locks = [dict(lk, fi=fi, bias=bias, t_est=tl + tw * (lk['w'] - 1)) for lk in locks]
+        rng = random.Random('%d:%s:%d:%d:%s:%d:%d' % (self.seed, self.ins_idx, fi, bias, pas, sweep, tag))
+        queue = lock_order(locks, rng, SPACING_S)
+        planned = {pkey(lk, bias) for lk in queue}
+        counted = 0
+        while queue:
+            now = self.clock.now()
+            j = next((j for j, lk in enumerate(queue)
+                      if now - self.last_end.get(pkey(lk, bias), -1e300) >= SPACING_S), None)
+            if j is None:
+                self._idle(min(self.last_end[pkey(lk, bias)] for lk in queue) + SPACING_S)
+                continue
+            lk = queue.pop(j)
+            ck = (fi, bias, lk['part'], lk['c8'], lk['c5'], lk['c6'])
+            lim = self.limits.get(ck)
+            if lim is not None and lk['drive'] >= lim - 1e-12:
+                self._log(event='dropped', reason='at or above the drive %.4g that overloaded or clipped' % lim,
+                          part=lk['part'], fi=fi, bias=bias, cell=[lk['c8'], lk['c6'], lk['c5']], drive=lk['drive'])
+                continue
+            st = self._lock_point(lk, fi, bias, li, pas, sweep)
+            self.last_end[pkey(lk, bias)] = self.clock.now()
+            if st == 'kept':
+                counted += 1
+            elif st in ('overload', 'clip'):
+                self.limits[ck] = min(lim if lim is not None else lk['drive'], lk['drive'])
+                drop = [q for q in queue if (fi, bias, q['part'], q['c8'], q['c5'], q['c6']) == ck
+                        and q['drive'] >= lk['drive'] - 1e-12]
+                queue = [q for q in queue if not any(q is d for d in drop)]
+                self._log(event='dropped', reason=st, part=lk['part'], fi=fi, bias=bias,
+                          cell=[lk['c8'], lk['c6'], lk['c5']], drives=[lk['drive']] + [q['drive'] for q in drop])
+                if st == 'overload' and lk.get('kind', 'ladder') == 'ladder':
+                    rep = self._replacement(lk, fi, bias, planned)
+                    if rep is not None:
+                        queue.append(rep)
+                        planned.add(pkey(rep, bias))
+                        self._log(event='replaced', part=lk['part'], fi=fi, bias=bias,
+                                  cell=[lk['c8'], lk['c6'], lk['c5']], drive=lk['drive'], by=rep['drive'])
+            elif not lk.get('retried'):
+                queue.append(dict(lk, retried=True))
+            else:
+                self.lost.append({'part': lk['part'], 'fi': fi, 'bias': bias, 'c8': lk['c8'], 'c5': lk['c5'],
+                                  'c6': lk['c6'], 'drive': lk['drive'], 'pass': pas})
+                self._log(event='lost', part=lk['part'], fi=fi, bias=bias, cell=[lk['c8'], lk['c6'], lk['c5']],
+                          drive=lk['drive'])
+        return counted
+
+    def _open_stay(self, fi):
+        """A new stay at fi, bias 0: release, LCR_SET frequency and level (R10c.3 item 3: a stay runs from one
+        LCR_SET to the next)."""
+        if self.locked:
+            self._release()
+        self._set('frequency', fi)
+        self._set('level', LEVEL_WORD)
+        self.stay += 1
+        self.stay_t0 = self.clock.now()
+
+    def _stay(self, fi, locks, pas, sweep):
+        """A bias-0 stay at fi with its locks, then release and the STATE check."""
+        self._open_stay(fi)
+        n = self._run_queue(locks, fi, 0, pas, sweep)
+        if self.locked:
+            self._release()
+        self._expect8(fi, LEVEL_WORD, 0)
+        return n
 
     # -- one insertion -----------------------------------------------------------------------------------
     def _check_part(self, part):
         """The part check at the check frequency, level 0.6 V, bias 0 (R6.6 item 3a): the autoranged
-        |Z_nom| against the stated value; the prompt repeats on a miss, at most CHECK_TRIES times."""
+        |Z_nom| against the stated value; the prompt repeats on a miss, at most CHECK_TRIES times. Skipped
+        for the part the warm-up has just checked (still in the clips)."""
+        if self.prechecked is not None:
+            same = self.prechecked == part.name
+            self.prechecked = None
+            if same:
+                self.ctx = {'part': part.name, 'insertion': part.insertion}
+                self._log(event='part check', part=part.name, verdict='done by the warm-up')
+                return
         fi = self.plan.check_fi
         tol = CHECK_TOL_STATED if part.kind in ('anchor', 'sum') else CHECK_TOL_LOOSE
         want = nominal_z(part, fi)
@@ -1646,7 +1992,8 @@ class SweepCollector(Collector):
                       % (part.name, CHECK_TRIES, z, want, tol))
 
     def _auto(self, part, fi, bias):
-        """The autoranged record at (fi, the level word, bias), appended to autos8; None when not kept."""
+        """The autoranged record at (fi, the level word, bias) with the 18a.5 confirmation (the next record
+        carries the same cell; the later one is judged), appended to autos8; None when not kept."""
         li = LEVEL_WORD_BIAS if bias else LEVEL_WORD
         self.ctx.update(fi=fi, bias=bias, step='auto', lock=None)
         if self.locked:
@@ -1657,6 +2004,9 @@ class SweepCollector(Collector):
         rec = None
         for _ in range(2):
             w, hx = self._wait(ref, self.plan.t_auto)
+            if w is None:
+                break
+            w, hx = self._confirmed(w, hx, self.plan.t_auto)
             if w is None:
                 break
             ref = w.window
@@ -1671,24 +2021,15 @@ class SweepCollector(Collector):
         a = {'part': part.name, 'fi': fi, 'bias': bias, 'c5': rec.c5, 'c6': rec.c6, 'c8': rec.c8, 'a_v': rec.a_v,
              'a_i': rec.a_i, 'level': lc1020e._f32(self.lbits[li]), 'z_re': rec.z_re, 'z_im': rec.z_im,
              'window': rec.window, 's2v': rec.sig2_v, 's2i': rec.sig2_i, 'n': rec.n, 'ref_i': rec.ref_i,
-             'round': self.round}
+             'round': self.round, 'ins': self.ins_idx}
         self.autos8.append(a)
         return a
 
-    def _set_bias(self, bias, fi):
-        """LCR_SET of the level word and the bias (released), then STEADY (R6.6 item 5 [B2]): 4 consecutive
-        kept windows with both midpoints within the BIAS limit of the previous one's, the mean of the last 3
-        within 30 ppm / 30 urad of the 3 before; t_bias 34 s. Returns True when steady."""
-        if self.locked:
-            self._release()
+    def _steady(self, bias, fi):
+        """STEADY (R6.6 item 5 [B2]) at the settings in force: 4 consecutive kept windows with both
+        midpoints within the BIAS limit of the previous one's, the mean of the last 3 within 30 ppm / 30
+        urad of the 3 before; t_bias 34 s. Returns True when steady."""
         li = LEVEL_WORD_BIAS if bias else LEVEL_WORD
-        if bias:
-            self._set('level', li)
-            self._set('bias', BIAS_INDEX)
-            self.bias_changed = True
-        else:
-            self._set('bias', 0)
-            self._set('level', li)
         self.ctx.update(step='steady', bias=bias, fi=fi, lock=None)
         ref = self._raw()[0].window
         t0 = self.clock.now()
@@ -1717,10 +2058,24 @@ class SweepCollector(Collector):
         self._log(event='bias transient did not end in t_bias', bias=bias, fi=fi)
         return False
 
+    def _set_bias(self, bias, fi):
+        """LCR_SET of the level word and the bias (released), then STEADY. Returns True when steady."""
+        if self.locked:
+            self._release()
+        li = LEVEL_WORD_BIAS if bias else LEVEL_WORD
+        if bias:
+            self._set('level', li)
+            self._set('bias', BIAS_INDEX)
+            self.bias_changed = True
+        else:
+            self._set('bias', 0)
+            self._set('level', li)
+        return self._steady(bias, fi)
+
     def _h1(self, part, auto):
         """H1 heating dwell (R8c.9 item 4): the in-band cell of the autoranged pair at 1.1 V nearest the
         band middle, OCAL_LEVEL 0.05 then 1.1 V, 60 windows; a fitted change above 30 ppm stops the run
-        before the part's sweeps."""
+        before the part's survey."""
         fi = self.plan.check_fi
         v0, i0 = per_volt(auto, auto['c8'])
         lo, hi = ocal_fit.BAND8
@@ -1737,15 +2092,20 @@ class SweepCollector(Collector):
             self._release()
         self._set('frequency', fi)
         self._set('level', LEVEL_WORD)
+        # the LCR_SETs end the stay in force (R10c.3 item 3): without a new one the dwell's blocks were counted
+        # from the previous stay's start, which a resumed run does not have (h_off_resume: block 1 against 0)
+        self.stay += 1
+        self.stay_t0 = self.clock.now()
         self._lock(cell)
         self._olevel(DRIVE_MIN)
         ref = self._olevel(DRIVE_MAX).window
         self.step_id += 1
         self.epoch += 1
         meta = {'fi': fi, 'bias': 0, 'part': part.name, 'kind': 'h1', 'step': self.step_id, 'sweep': -1,
-                'epoch': self.epoch, 'dir': '', 'drive': DRIVE_MAX, 'round': self.round}
-        got, times, _ = self._windows(cell, H1_WINDOWS, ref, DRIVE_MAX, fi, LEVEL_WORD, 0,
-                                      limit=self.plan.t_cell * (H1_WINDOWS + 2))
+                'epoch': self.epoch, 'dir': '', 'drive': DRIVE_MAX, 'round': self.round, 'pass': 'N',
+                'stay': self.stay, 'ins': self.ins_idx}
+        got, times, _, _ = self._windows(cell, H1_WINDOWS, ref, DRIVE_MAX, fi, LEVEL_WORD, 0,
+                                         limit=self.plan.t_cell * (H1_WINDOWS + 2))
         self._release()
         if len(got) < 10:
             raise Stopped('H1 %s: %d windows at 1.1 V, too few for the trend' % (part.name, len(got)))
@@ -1760,55 +2120,23 @@ class SweepCollector(Collector):
         # trend inside the window scatter is reported with its SE and does not stop the run
         if tf['significant'] and abs(tf['change']) > H1_LIMIT:
             raise Stopped('H1 heating: %s changed %.1f +- %.1f ppm over the 1.1 V dwell (%s, p %.3g over the %d '
-                          'models), more than %.0f ppm: the run stops before its sweeps; fix the part more firmly or '
+                          'models), more than %.0f ppm: the run stops before its survey; fix the part more firmly or '
                           'replace it, then resume' % (part.name, tf['change'] * 1e6, tf['se'] * 1e6, tf['model'],
                                                        tf['p_family'], 1 + len(H1_TAUS), H1_LIMIT * 1e6))
 
-    def _sweeps(self, part, fi, bias, pairs, only_cells=None, ladder=LADDER, targeted=True, after_first=None):
-        """The four sweeps of the part's pairs at (fi, bias) (clip stop on the up sweeps), each followed
-        by the targeted steps and the I0 bisection assigned to these pairs."""
-        n0 = self.n0_of(fi)
-        cands = self.cands(fi)
-        tplan = targeted_plan(cands, n0) if targeted else {}
-        bplan = bisect_plan(cands) if targeted else {}
-        mine = {pr for pr in cands if pr[0] == part.name and pr[1] in pairs}
-        for r, d in enumerate(SWEEP_DIRS):
-            for pr in sorted(mine):
-                v0, i0 = cands[pr]
-                pp = plan_pair(v0, i0, n0, ladder)
-                key = (fi, bias, pr[0], pr[1])
-                top = self.clip_max.get(key, len(ladder) - 1)
-                ks = sorted(k for k in pp if k <= top)
-                if d == 'down':
-                    ks = ks[::-1]
-                for k in ks:
-                    cells = [c for c in pp[k] if only_cells is None or c in only_cells]
-                    if not cells:
-                        continue
-                    res = self._step(part, pr[1], ladder[k], cells, fi, bias, 'ladder', r, d, clip_key=key)
-                    if res['clip'] and d == 'up':
-                        self.clip_max[key] = k - 1
-                        self.stops.append({'pair': list(pr), 'fi': fi, 'bias': bias, 'sweep': r, 'drive': ladder[k],
-                                           'why': res['clip']})
-                        self._log(event='clip stop', pair=list(pr), fi=fi, bias=bias, drive=ladder[k], why=res['clip'])
-                        break
-            for (ch, code, kind), (pr, a, cell) in sorted(tplan.items()):
-                if pr in mine:
-                    self._step(part, pr[1], a, [cell], fi, bias, kind, r, d)
-            for c8, (pr, a0, c5) in sorted(bplan.items()):
-                if pr in mine:
-                    self._bisect(part, c8, a0, c5, fi, bias, r, d)
-            if r == 0 and after_first is not None:
-                after_first()
+    def _bisect(self, part, c8, a0, c5, fi, bias, pas='N'):
+        """I0 at c8 under the lock (a forced range): one lock per drive at cell (c5, c6 0), drives x 2^(1/12)
+        from a0 up to the first that keeps no window (the overload record or the overload set), then five
+        halvings between the last clean and the first overloaded drive."""
+        li = LEVEL_WORD_BIAS if bias else LEVEL_WORD
+        base = {'part': part.name, 'c8': c8, 'c5': c5, 'c6': 0, 'kind': 'bisect', 'w': 1}
 
-    def _bisect(self, part, c8, a0, c5, fi, bias, r, d):
-        """I0 at c8 under the lock (a forced range): the top step repeated with drives x 2^(1/12) up to
-        the overload set, then five halvings between the last clean and the first overloaded drive."""
+        def clean(a):
+            return self._lock_point(dict(base, drive=a), fi, bias, li, pas, -1) == 'kept'
         good, bad = None, None
         a = a0
         while a <= DRIVE_MAX + 1e-12:
-            res = self._step(part, c8, a, [(c5, 0)], fi, bias, 'bisect', r, d)
-            if res['overload'] or not res['kept']:
+            if not clean(a):
                 bad = a
                 break
             good = a
@@ -1820,17 +2148,49 @@ class SweepCollector(Collector):
         hi = bad
         for _ in range(BISECT_HALVINGS):
             m = 0.5 * (lo + hi)
-            res = self._step(part, c8, m, [(c5, 0)], fi, bias, 'bisect', r, d)
-            if res['overload'] or not res['kept']:
-                hi = m
-            else:
+            if clean(m):
                 lo = m
+            else:
+                hi = m
         self._log(event='bisect', c8=c8, fi=fi, bias=bias, edge=[lo, hi])
 
-    def _single(self, part):
-        """A single part's insertion: the part check, H1 (100R, 10R, 1R), the autoranged record at every
-        fi, then per fi the sweeps at bias 0 (the noise re-check after the first up sweep) and the same
-        under bias 0.5 V (R8b.5)."""
+    def _survey(self, part, sv):
+        """Round 1's survey of a single part (R10c.3 items 3, 4, 5), pass 'N': sweep 1 at every fi (every survey
+        point once with one window, the repeat subset with two, the bottom steps with one), then sweep 2 at every
+        fi (the repeat subset once more with one window, the third reads with two, the part's top steps with one,
+        then its I0 bisection), each sweep at each fi its own stay."""
+        for fi in [f for f in self.plan.fis if f in sv]:
+            s = sv[fi]
+            rep = {tuple(k) for k in s['repeat']}
+            locks = [dict(p, w=2 if pkey(p) in rep else 1) for p in s['points']]
+            locks += [dict(p, w=1) for p in s['bottom']]
+            if locks:
+                self._stay(fi, locks, 'N', 0)
+        for fi in [f for f in self.plan.fis if f in sv]:
+            s = sv[fi]
+            rep = {tuple(k) for k in s['repeat']}
+            third = {tuple(k) for k in s['third']}
+            locks = [dict(p, w=1) for p in s['points'] if pkey(p) in rep]
+            locks += [dict(p, w=2, third=True) for p in s['points'] if pkey(p) in third]
+            cands = self.cands(fi)
+            for (ch, code, kind), (pr, a, cell) in sorted(targeted_plan(cands, {}).items()):
+                if kind == 'top' and pr[0] == part.name:
+                    locks.append({'fi': fi, 'part': part.name, 'c8': pr[1], 'c5': cell[0], 'c6': cell[1], 'drive': a,
+                                  'kind': 'top', 'w': 1, 'code': '%s%d' % (ch, code)})
+            bis = [(c8, pr, a0, c5) for c8, (pr, a0, c5) in sorted(bisect_plan(cands).items()) if pr[0] == part.name]
+            if not locks and not bis:
+                continue
+            self._open_stay(fi)
+            self._run_queue(locks, fi, 0, 'N', 1)
+            for c8, pr, a0, c5 in bis:
+                self._bisect(part, c8, a0, c5, fi, 0)
+            if self.locked:
+                self._release()
+            self._expect8(fi, LEVEL_WORD, 0)
+
+    def _single_r1(self, part):
+        """A single part in round 1 (R10c.3): the part check, the autoranged record at every fi, H1 (100R, 10R,
+        1R), the survey with its top steps and bisection."""
         self._check_part(part)
         autos = {}
         for fi in self.plan.fis:
@@ -1842,79 +2202,267 @@ class SweepCollector(Collector):
         role = part.role or ('100R' if part.kind == 'anchor' and abs(math.log10(part.value / 100.0)) < 0.3 else None)
         if role in H1_ROLES and self.plan.check_fi in autos:
             self._h1(part, autos[self.plan.check_fi])
+        singles = [p.name for p in self.plan.singles()]
+        later = set(singles[singles.index(part.name):])
+        sv = {}
         for fi in self.plan.fis:
-            a = autos.get(fi)
-            if a is None:
+            if fi not in autos:
                 continue
-            pairs = pair_c8s(part, a['c8'])
-            if self.locked:
-                self._release()
-            self._set('frequency', fi)
-            self._set('level', LEVEL_WORD)
+            cands = {pr: v for pr, v in self.cands(fi).items() if pr[0] in later}
+            done = {b['code'] for b in self.bottoms.get(fi, [])}
+            s = survey_points(part, fi, cands, {})
+            s['bottom'] = [b for b in s['bottom'] if b['code'] not in done]
+            sv[fi] = s
+            self.survey_meta[fi] = {'n': len(s['points']), 'repeat': s['repeat'], 'third': s['third'],
+                                    'bottom': [b['code'] for b in s['bottom']]}
+            self.bottom_now += s['bottom']
+            self.bottoms.setdefault(fi, []).extend(s['bottom'])
+        self._survey(part, sv)
 
-            def recheck(fi=fi):
-                if self.locked:
-                    self._release()
-                self.noise_update(fi)
-                self.planner(fi)
-            self._sweeps(part, fi, 0, pairs, after_first=recheck)
-            if self.locked:
-                self._release()
-            self._expect8(fi, LEVEL_WORD, 0)
-            if self.plan.bias:
-                if self._set_bias(1, fi):
-                    self._auto(part, fi, 1)
-                    self._sweeps(part, fi, 1, pairs)
-                    if self.locked:
-                        self._release()
-                    self._expect8(fi, LEVEL_WORD_BIAS, 1)
-                else:
-                    self.stops.append({'part': part.name, 'fi': fi, 'bias': 1, 'why': 'bias transient did not end in t_bias'})
-                self._set_bias(0, fi)
+    def _sum_locks(self, a):
+        """A sum's locks at one frequency (R10.4 item 6 with R10c.1's neighbour): the autoranged cell at OCAL_LEVEL
+        0.1, 0.3, 0.6 V, and at 0.3 V its c6 - 1 (at c6 0 the cell (c8 - 1, c6 3), none at c8 0) and its c6 + 1
+        (none at c6 7)."""
+        c8, c6, c5 = a['c8'], a['c6'], a['c5']
+        base = {'part': a['part'], 'kind': 'sum', 'w': 1}
+        out = [dict(base, c8=c8, c6=c6, c5=c5, drive=d) for d in (0.1, 0.3, 0.6)]
+        if c6 >= 1:
+            out.append(dict(base, c8=c8, c6=c6 - 1, c5=c5, drive=0.3))
+        elif c8 >= 1:
+            out.append(dict(base, c8=c8 - 1, c6=3, c5=c5, drive=0.3))
+        if c6 <= 6:
+            out.append(dict(base, c8=c8, c6=c6 + 1, c5=c5, drive=0.3))
+        return out
 
     def _once(self, part):
-        """A sum (every fi) or the capacitor (the check frequency only): the autoranged c8, one up sweep."""
+        """A sum (every fi, pass 'S', _sum_locks) or the capacitor (the check frequency, its plan_pair points at
+        its autoranged c8, one window each, report only; pass 'N'), round 1 only."""
         self._check_part(part)
         fis = self.plan.fis if part.kind == 'sum' else (self.plan.check_fi,)
-        kind = 'sum' if part.kind == 'sum' else 'cap'
         for fi in fis:
             a = self._auto(part, fi, 0)
             if a is None:
                 continue
+            if part.kind == 'sum':
+                self._stay(fi, self._sum_locks(a), 'S', -1)
+                continue
             v0, i0 = per_volt(a, a['c8'])
-            pp = plan_pair(v0, i0, self.n0_of(fi))
-            if self.locked:
-                self._release()
-            self._set('frequency', fi)
-            self._set('level', LEVEL_WORD)
-            for k in sorted(pp):
-                self._step(part, a['c8'], LADDER[k], pp[k], fi, 0, kind, -1, 'up')
-            if self.locked:
-                self._release()
-            self._expect8(fi, LEVEL_WORD, 0)
+            pp = plan_pair(v0, i0, {})
+            locks = [{'part': part.name, 'c8': a['c8'], 'c5': c5, 'c6': c6, 'drive': LADDER[k], 'kind': 'cap', 'w': 1}
+                     for k in sorted(pp) for (c5, c6) in pp[k]]
+            if locks:
+                self._stay(fi, locks, 'N', -1)
 
     def _keep(self, rec, fi, li, part, auto=False, bridge=False):
-        """The terminal windows of the base Collector's _terminal as revision-8 RUNFILE windows."""
+        """The terminal windows of _terminal as RUNFILE windows."""
         if part.kind in ('short', 'open'):
             self.lock_id += 1
             self.wins8.append(entry8(rec, {'fi': fi, 'bias': 0, 'part': part.name, 'kind': 'terminal',
                                            'lock': self.lock_id, 'step': -1, 'sweep': -1, 'epoch': self.epoch,
                                            'dir': '', 'drive': 0.0, 'round': self.round, 'insertion': part.insertion,
-                                           'level': li, 't': round(self.clock.now(), 4)}))
+                                           'level': li, 't': round(self.clock.now(), 4), 'pass': 'N',
+                                           'stay': self.stay, 'ins': self.ins_idx}))
         else:
             Collector._keep(self, rec, fi, li, part, auto, bridge)
 
-    def insertion(self, part):
-        """One insertion: its windows and autoranged records go to wins8 / autos8."""
+    def _terminal(self, part):
+        """Short / open (R10c.6 item 7): per fi and level the autoranged reading with up to TERM_TRIES attempts of
+        t_auto; when all end in 'no window', the cell seen most often in those records is taken as the autoranged
+        cell and logged 'autoranged: not steady'; the lock cell is terminal_cell(that cell, the kept cells), where
+        n_terminal locked windows are read."""
+        w_enter = self._ask(part)
+        for fi in self.plan.fis:
+            for li in self.plan.levels:
+                self.ctx.update(fi=fi, level=li, step='auto', lock=None)
+                name = {'part': part.name, 'insertion': part.insertion, 'fi': fi, 'level': li}
+                w_ref = self._point(fi, li)
+                ref = self._ref(w_ref, w_enter)
+                w_enter = None
+                self.stay += 1
+                self.stay_t0 = self.clock.now()
+                self.seen_cells = []
+                v, rec = 'no window', None
+                for attempt in range(TERM_TRIES):
+                    v, rec = self._reading(ref, self.plan.t_auto, 'auto-terminal', fi, li, part)
+                    if v != 'no window':
+                        break
+                    ref = self._raw()[0].window
+                seen, self.seen_cells = self.seen_cells, None
+                self._measure()
+                steady = True
+                if v == 'kept':
+                    auto_cell = cell_of(rec)
+                elif v == 'no window' and seen:
+                    count = {}
+                    for c in seen:
+                        count[c] = count.get(c, 0) + 1
+                    auto_cell = max(count, key=lambda c: (count[c], -seen.index(c)))
+                    steady = False
+                    self.term_unsteady.append(dict(name, cell=list(auto_cell), seen=count[auto_cell], records=len(seen)))
+                    self._log(event='autoranged: not steady', cell=list(auto_cell), **name)
+                else:
+                    self.short_points.append(dict(name, windows=0, reason='autoranged reading: ' + v))
+                    self._expect_state(fi, li)
+                    continue
+                t = terminal_cell(auto_cell, self.kept_all.get(fi, set()))
+                if t is None:
+                    self.short_points.append(dict(name, windows=0, reason='no kept resistor cell at this frequency'))
+                    self._expect_state(fi, li)
+                    continue
+                self.terminal_cells.append(dict(name, auto=list(auto_cell), cell=list(t), steady=steady))
+                self.ctx.update(step='terminal', lock=[t[2], t[1], t[0]])
+                w_l = self._lock(t).window
+                last, got, nseen = w_l, 0, 0
+                while got < self.plan.n_terminal and nseen < self.plan.max_term:
+                    r, hx = self._wait(last, self.plan.t_term)
+                    if r is None:
+                        self._decide('no window', limit=self.plan.t_term)
+                        break
+                    nseen += 1
+                    last = r.window
+                    if r.window == (w_l + 1) & MASK32 and r.flags:
+                        self._decide('skipped: flags %d in window ref + 1 (they may predate the lock)' % r.flags, r, hx)
+                        continue
+                    vt = judge(r, 'terminal', fi, self.lbits[li], self.bbits[0], codes=t,
+                               zero_ok=part.kind == 'short', keep_min=self.plan.keep_min)
+                    self._decide(vt, r, hx)
+                    if vt == 'kept':
+                        got += 1
+                        self._keep(r, fi, li, part)
+                if got < self.plan.n_terminal:
+                    self.short_points.append(dict(name, windows=got, reason='%d of %d windows' % (got, self.plan.n_terminal)))
+                self._release()
+                self._expect_state(fi, li)
+
+    def _single_r2(self, part):
+        """A single part in round 2 (R10c.6 item 3): the part check; per fi one stay (R10c.6 item 1): its planned
+        locks (pass 'L'), released, G-P with at most TOPUPS top-ups read at once in the same stay; then for the
+        anchors and the 1M the bias pass (pass 'B')."""
+        self._check_part(part)
+        for fi in self.state['r2_fis']:
+            locks = [dict(lk) for lk in self.r2locks.get(fi, []) if lk['part'] == part.name]
+            if not locks:
+                continue
+            self._open_stay(fi)
+            self._run_queue(locks, fi, 0, 'L', -1)
+            if self.locked:
+                self._release()
+            self._gp(part, fi)
+            if self.locked:
+                self._release()
+            self._expect8(fi, LEVEL_WORD, 0)
+        if self.plan.bias_part(part):
+            self._bias_pass(part)
+
+    def _gp(self, part, fi):
+        """G-P of the part at fi (R10c.8, owner 2026-12-03) through ocal_fit.plan_run (plan['gp']), released
+        (P's computation would outlast the keep-alive). A failing judgement measures the part's excess, the
+        G-P scale (per component the judged scale x max(chi2 / dof, 1)): it is recorded at once (gp_scale_now,
+        the insertion file, the RUNFILE's gp_scale) and carried into V of P and of the final fit. P plans with
+        it as the re-plan after the part would (the part and the round-2 parts still to come, gp_rest): locks
+        it adds for the part are read at once in the stay in force and the part is judged again with the scale
+        (at most TOPUPS times); P adds none for the part and meets the targets: the part passes with its
+        scale. The part is listed (the run stops when the insertion ends) only when P still adds locks for it
+        after TOPUPS top-ups, when P adds none but cannot meet the targets, or when a failing component carries
+        no measured excess (gate_gp's 'why')."""
+        for k in range(TOPUPS + 1):
+            res = ocal_fit.plan_run(self._r8(), self._plan_args([part.name] + list(self.gp_rest), [fi],
+                                                                gp={'part': part.name, 'fi': fi, 'topups': k}),
+                                    TARGETS, FI_CAP_S)
+            g = res[fi]['gp']
+            for line in g.get('lines', []):
+                self._say('G-P %s fi %d: %s' % (part.name, fi, line))
+            sc = {c: float(g['scale'][c]) for c in ocal_fit.COMPS}
+            if any(v > 1.0 for v in sc.values()):
+                self.gp_scale_now[(fi, part.name)] = sc
+            add = [] if g['ok'] else [lk for lk in _norm_locks(res[fi].get('locks')) if lk['part'] == part.name]
+            ok = bool(g['ok']) or (not add and bool(g.get('measured')) and bool(res[fi].get('ok')))
+            self.gp.append({'part': part.name, 'fi': fi, 'topups': k, 'ok': bool(g['ok']), 'scale': sc,
+                            'judged_scale': {c: float(g['judged_scale'][c]) for c in ocal_fit.COMPS},
+                            'passed': ok, 'added': len(add)})
+            self._log(event='G-P', part=part.name, fi=fi, topups=k, ok=bool(g['ok']), scale=sc, passed=ok,
+                      added=len(add))
+            if ok:
+                if not g['ok']:
+                    self._say('G-P %s fi %d: passes with its scale (mag %.3f, pha %.3f): the targets are met with '
+                              'it, P adds no lock' % (part.name, fi, sc['mag'], sc['pha']))
+                return True
+            if not add or k == TOPUPS:
+                why = ('no excess measured (%s)' % '; '.join('%s: %s' % (c, g[c]['why']) for c in ocal_fit.COMPS
+                                                             if 'why' in g.get(c, {}))
+                       if not g.get('measured') else
+                       'targets not met after %d top-ups' % k if add else 'targets not met, P adds no lock')
+                self.gp_failed.append({'part': part.name, 'fi': fi, 'topups': k, 'why': why})
+                return False
+            self._run_queue(add, fi, 0, 'L', -1, tag=k + 1)
+            if self.locked:
+                self._release()
+        return False
+
+    def _bias_pass(self, part):
+        """The bias pass B of a part (R10c.6 item 3, R10a.4 item 6): bias 0.5 V on once with STEADY, per fi of
+        round 2 the part's bias locks of P (STEADY after every frequency change under bias), bias off, STEADY."""
+        fis = [fi for fi in self.state['r2_fis'] if any(lk['part'] == part.name for lk in self.r2bias.get(fi, []))]
+        if not fis:
+            return
+        on = False
+        for fi in fis:
+            if self.locked:
+                self._release()
+            self._set('frequency', fi)
+            ok = self._steady(1, fi) if on else self._set_bias(1, fi)
+            on = True
+            if not ok:
+                self.stops.append({'part': part.name, 'fi': fi, 'bias': 1, 'why': 'bias transient did not end in t_bias'})
+                continue
+            self.stay += 1
+            self.stay_t0 = self.clock.now()
+            self._run_queue([dict(lk) for lk in self.r2bias[fi] if lk['part'] == part.name], fi, 1, 'B', -1)
+            if self.locked:
+                self._release()
+            self._expect8(fi, LEVEL_WORD_BIAS, 1)
+        if not self._set_bias(0, fis[-1]):
+            self.stops.append({'part': part.name, 'fi': fis[-1], 'bias': 0, 'why': 'bias off: no STEADY in t_bias'})
+
+    def _end_1k(self, part):
+        """The end 1K (R10c.7 item 1): the part check, then per fi of round 2 its drift set of the plan point, two
+        windows per lock, random order, its own stay (pass 'D')."""
+        self._check_part(part)
+        for fi in self.state['r2_fis']:
+            pts = self.plan_doc['drift'].get(str(fi), [])
+            locks = [{'part': p['part'], 'c8': p['c8'], 'c5': p['c5'], 'c6': p['c6'], 'drive': p['drive'],
+                      'kind': 'ladder', 'w': 2} for p in pts]
+            if locks:
+                self._stay(fi, locks, 'D', -1)
+
+    def insertion(self, part, stage, idx):
+        """One insertion (its windows and autoranged records go to wins8 / autos8); the host's power source is
+        logged and a change printed before the part's prompt (R10c.6 item 8). Returns its seconds."""
         self.ctx = {'part': part.name, 'insertion': part.insertion}
-        if part.single():
-            self._single(part)
-        elif part.kind in ('sum', 'capacitor'):
-            self._once(part)
+        self.ins_idx = idx
+        pw = self.power()
+        self.power_now = pw
+        seen = self.state.setdefault('power_seen', [])
+        self._log(event='power', source=pw)
+        if seen and seen[-1] != pw:
+            self._say('the host power source changed: %s, before %s; keep one supply for the whole run' % (pw, seen[-1]))
+        if not seen or seen[-1] != pw:
+            seen.append(pw)
+        t0 = self.clock.now()
+        if stage == 'r1':
+            if part.single():
+                self._single_r1(part)
+            elif part.kind in ('sum', 'capacitor'):
+                self._once(part)
+            else:
+                self._terminal(part)
+        elif stage == 'r2':
+            self._single_r2(part)
         else:
-            self._terminal(part)
+            self._end_1k(part)
         if self.locked:
             self._release()
+        return self.clock.now() - t0
 
     # -- files ---------------------------------------------------------------------------------------
     def _log_digest(self):
@@ -1923,7 +2471,10 @@ class SweepCollector(Collector):
             return d()
         return hashlib.sha256(json.dumps(getattr(self.log, 'lines', []), sort_keys=True).encode()).hexdigest()
 
-    def _write_insertion(self, base, idx, part):
+    def _next_index(self):
+        return max([len(self.plan.round1()) - 1] + [i['index'] for i in self.state['insertions']]) + 1
+
+    def _write_insertion(self, base, idx, part, stage, elapsed):
         """<stamp>-ins<NN>.json (mode x), then the state file (a temporary name, os.replace) (R8c.7 items
         1, 2). A stop between the two leaves an insertion file the state does not name: ignored, the
         insertion is collected again."""
@@ -1933,22 +2484,37 @@ class SweepCollector(Collector):
         while os.path.exists(name):          # an insertion file the state does not name (a stop between)
             name = '%s-%d.json' % (stem, k)
             k += 1
-        doc = {'index': idx, 'part': part.as_dict(), 'round': self.round, 'windows': self.wins8, 'autos': self.autos8,
-               'noise': {str(k): {'n0': {'%s%d' % kk: vv for kk, vv in v['n0'].items()}, 'kappa2': v['kappa2']}
-                         for k, v in sorted(self.noise.items())},
-               'plan': {'sha256': self.plan.digest(),
-                        'raised': [[k[0], k[1], k[2], v] for k, v in sorted(self.raised.items())],
-                        'clip_max': [list(k) + [v] for k, v in sorted(self.clip_max.items())]},
-               'stops': self.stops, 'h1': self.h1, 'raw_log_sha256': self._log_digest(),
-               'remeasured': sorted(self.remeasured)}
+        doc = {'index': idx, 'part': part.as_dict(), 'stage': stage, 'round': self.round, 'windows': self.wins8,
+               'autos': self.autos8, 'survey': {str(f): v for f, v in sorted(self.survey_meta.items())},
+               'bottom': self.bottom_now, 'plan': {'sha256': self.plan.digest()},
+               'limits': [list(k) + [v] for k, v in sorted(self.limits.items())],
+               'clip_ref': [list(k) + [v] for k, v in sorted(self.clip_ref.items())],
+               'cadence': self.cad_ins, 'counters': {'lock': self.lock_id, 'step': self.step_id, 'epoch': self.epoch,
+                                                     'stay': self.stay},
+               'lost': self.lost, 'overloads': self.overloads, 'clipped': self.clipped,
+               'terminals_unsteady': self.term_unsteady, 'gp': self.gp, 'gp_failed': self.gp_failed,
+               'gp_scale': _gp_rows(self.gp_scale_now),
+               'stops': self.stops, 'h1': self.h1, 'power': self.power_now, 'elapsed': round(elapsed, 3),
+               'raw_log_sha256': self._log_digest(), 'remeasured': sorted(self.remeasured)}
         text = json.dumps(doc, sort_keys=True, allow_nan=False)
         with open(name, 'x') as fh:
             fh.write(text)
         sha = hashlib.sha256(text.encode()).hexdigest()
-        self.state['insertions'].append({'index': idx, 'part': part.name, 'file': os.path.basename(name), 'sha256': sha,
-                                         'round': self.round, '_windows': list(self.wins8), '_autos': list(self.autos8)})
+        self.state['insertions'].append({'index': idx, 'part': part.name, 'stage': stage, 'file': os.path.basename(name),
+                                         'sha256': sha, 'round': self.round, 'elapsed': round(elapsed, 3),
+                                         '_windows': list(self.wins8), '_autos': list(self.autos8),
+                                         '_gp_scale': _gp_rows(self.gp_scale_now)})
+        if stage == 'r1':
+            self.state['r1_elapsed'] = self.state.get('r1_elapsed', 0.0) + elapsed
+            if self.survey_meta:
+                self.survey_by_part[part.name] = {str(f): v for f, v in self.survey_meta.items()}
+        elif stage == 'r2':
+            self.state['r2_elapsed'] = self.state.get('r2_elapsed', 0.0) + elapsed
         self._save_state(base)
         self.wins8, self.autos8, self.stops, self.h1 = [], [], [], []
+        self.lost, self.overloads, self.clipped, self.term_unsteady, self.gp = [], [], [], [], []
+        self.survey_meta, self.bottom_now, self.cad_ins, self.gp_failed = {}, [], {}, []
+        self.gp_scale_now = {}
         return name
 
     def _save_state(self, base):
@@ -1961,19 +2527,23 @@ class SweepCollector(Collector):
             os.fsync(fh.fileno())
         os.replace(tmp, base + '-state.json')
 
-    def new_state(self, base):
+    def new_state(self, base, stamp):
         oi = self.m.ocal_info()
+        self.seed = seed_of(stamp)
         self.state = {'uid': self.uid, 'firmware': self.info.firmware, 'capabilities': self.info.capabilities,
                       'parts': [p.as_dict() for p in self.plan.parts], 'plan_sha256': self.plan.digest(),
                       'ocal_crc': oi.crc, 'backups': [os.path.basename(p) for p in self.backups],
-                      'base': os.path.basename(base), 'approved_h': self.plan.approved_h, 'insertions': []}
+                      'base': os.path.basename(base), 'round': 1, 'seed': self.seed, 'r1_elapsed': 0.0,
+                      'insertions': []}
         self._save_state(base)
 
     # -- resume ----------------------------------------------------------------------------------------
     def resume_check(self, outdir, state):
         """R8c.7 item 3: refused (Refused; nothing sent but INFO and OCAL_INFO) when the UID, firmware,
-        capabilities, plan hash or active record CRC differ, or an insertion file's SHA-256 does not
-        match. Then loads the insertion files (windows, records, noise, raised windows, clip limits)."""
+        capabilities, plan hash or active record CRC differ, an insertion file's or the plan file's SHA-256
+        does not match, or --fi names a frequency outside the plan or comes before the plan point. Then loads
+        the insertion files (windows, records, limits, clip references, cadence, counters, survey subsets,
+        bottom steps) and the plan file."""
         info = self.m.info()
         uid = info.uid.hex().upper()
         why = []
@@ -1984,10 +2554,15 @@ class SweepCollector(Collector):
         if info.capabilities != state['capabilities']:
             why.append('capabilities 0x%08X, the state has 0x%08X' % (info.capabilities, state['capabilities']))
         if self.plan.digest() != state['plan_sha256']:
-            why.append('the plan differs from the state\'s (parts, frequencies or windows)')
+            why.append('the plan differs from the state\'s (parts, frequencies or constants)')
         oi = self.m.ocal_info()
         if oi.crc != state['ocal_crc']:
             why.append('active OCAL record CRC 0x%08X, the state has 0x%08X' % (oi.crc, state['ocal_crc']))
+        if self.fi_list is not None:
+            if state.get('round') != 2:
+                why.append('--fi applies at a resume after the plan point (the state is in round %s)' % state.get('round'))
+            elif not set(self.fi_list) <= set(self.plan.fis):
+                why.append('--fi %s: not all in the plan\'s frequencies %s' % (self.fi_list, list(self.plan.fis)))
         loaded = []
         for ins in state['insertions']:
             path = os.path.join(outdir, ins['file'])
@@ -2001,39 +2576,62 @@ class SweepCollector(Collector):
                 why.append('%s: SHA-256 differs from the state\'s' % ins['file'])
                 continue
             loaded.append((ins, json.loads(text)))
+        plan_doc = None
+        if state.get('plan_file'):
+            try:
+                with open(os.path.join(outdir, state['plan_file'])) as fh:
+                    text = fh.read()
+                if hashlib.sha256(text.encode()).hexdigest() != state['plan_file_sha256']:
+                    why.append('%s: SHA-256 differs from the state\'s' % state['plan_file'])
+                else:
+                    plan_doc = json.loads(text)
+            except OSError as e:
+                why.append('%s: %s' % (state['plan_file'], e))
         if why:
             raise Refused('resume refused: ' + '; '.join(why))
         for ins, doc in loaded:
             ins['_windows'] = doc['windows']
             ins['_autos'] = doc['autos']
+            ins['_gp_scale'] = doc.get('gp_scale', [])
             for a in doc['autos']:
                 if a['bias'] == 0:
                     v0, i0 = per_volt(a, a['c8'])
                     self.read8[(a['part'], a['fi'])] = (v0, i0, a['c8'])
-            for fi, c5, c6, w in doc['plan']['raised']:
-                self.raised[(fi, c5, c6)] = w
-            for row in doc['plan']['clip_max']:
-                self.clip_max[tuple(row[:4])] = row[4]
-            for k, v in doc['noise'].items():
-                self.noise[int(k)] = {'n0': {(kk[0], int(kk[1:])): vv for kk, vv in v['n0'].items()},
-                                      'kappa2': v['kappa2']}
+            for row in doc['limits']:
+                k = tuple(row[:6])
+                self.limits[k] = min(self.limits.get(k, row[6]), row[6])
+            for row in doc['clip_ref']:
+                self.clip_ref.setdefault(tuple(row[:6]), row[6])
+            for key, c in doc['cadence'].items():
+                cc = self.cadence.setdefault(key, {'lock': [], 'win': []})
+                cc['lock'] += c['lock']
+                cc['win'] += c['win']
+            n = doc['counters']
+            self.lock_id, self.step_id = max(self.lock_id, n['lock']), max(self.step_id, n['step'])
+            self.epoch, self.stay = max(self.epoch, n['epoch']), max(self.stay, n['stay'])
+            if doc['stage'] == 'r1' and doc['survey']:
+                self.survey_by_part[doc['part']['name']] = doc['survey']
+            for b in doc['bottom']:
+                self.bottoms.setdefault(b['fi'], []).append(b)
             self.remeasured |= set(doc.get('remeasured', []))
             for w in doc['windows']:
-                if w['kind'] in ocal_fit.STAGE1_KINDS and w['bias'] == 0:
+                if w['kind'] in ocal_fit.STAGE1_KINDS + ('sum',) and w['bias'] == 0:
                     self.kept_all.setdefault(w['fi'], set()).add((w['c8'], w['c6'], w['c5']))
-            self.lock_id = max([self.lock_id] + [w['lock'] for w in doc['windows']])
-            self.step_id = max([self.step_id] + [w['step'] for w in doc['windows']])
-            self.epoch = max([self.epoch] + [w['epoch'] for w in doc['windows']])
         self.info, self.uid = info, uid
         self.state = state
+        self.seed = state['seed']
+        self.plan_doc = plan_doc
+        if plan_doc is not None:
+            self.r2locks = {int(f): _norm_locks(v) for f, v in plan_doc['locks'].items()}
+            self.r2bias = {int(f): _norm_locks(v) for f, v in plan_doc['bias'].items()}
         self.round = max([0] + [i.get('round', 0) for i in state['insertions']])
         return loaded
 
-    def warmup(self, ref_part):
-        """R8c.7 items 4, 5: the 1K autoranged at the check frequency every 60 s until the meter has been
-        on 30 min (STATE time) and the last five lie within 30 ppm of their mean (at most 90 min); then the
-        link check at every fi against the first insertion's records (3 SE or 30 ppm), repeated once after
-        the rest of the 90 min; a failure stops the run."""
+    def warmup(self, ref_part, link=True):
+        """R8c.7 items 4, 5, at every session start (R10c.2 item 1): the 1K autoranged at the check frequency
+        every 60 s until the meter has been on 30 min (STATE time) and the last five lie within 30 ppm of their
+        mean (at most 90 min); then (link, at a resume) the link check at every fi against the first insertion's
+        records (3 SE or 30 ppm), repeated once after the rest of the 90 min; a failure stops the run."""
         self._check_part(ref_part)
         fi = self.plan.check_fi
         t0 = self.clock.now()
@@ -2057,6 +2655,9 @@ class SweepCollector(Collector):
         if not ready:
             raise Stopped('warm-up: no five readings within %.0f ppm after %.0f min (ppm from the first: %s)'
                           % (WARM_TOL * 1e6, WARM_MAX_S / 60.0, ', '.join(rel)))
+        if not link:
+            self.autos8 = []                     # the warm-up records are not the run's
+            return
         bad = []
         for attempt in range(2):
             bad = []
@@ -2086,18 +2687,311 @@ class SweepCollector(Collector):
         raise Stopped('link check: the 1K differs from its first insertion (%s); the meter has changed between the '
                       'sessions, the owner decides' % '; '.join(bad))
 
+    # -- the plan (R10c.4 .. R10c.6) -------------------------------------------------------------------
+    def _run_so_far(self):
+        """A RUNFILE of every window and record read so far (the insertion in hand included)."""
+        wins, autos = [], []
+        for ins in self.state['insertions']:
+            wins += ins.get('_windows', [])
+            autos += ins.get('_autos', [])
+        return self._runfile(wins + self.wins8, autos + self.autos8)
+
+    def _r8(self):
+        return ocal_fit.parse_run8(self._run_so_far())
+
+    def _plan_args(self, parts, fis, provisional=False, gp=None):
+        """The `plan` argument of ocal_fit.plan_run: fis; parts (the round-2 single parts still to come, in order);
+        read (the single parts read so far); bias_parts; cands {fi: in-band candidate points of every single part
+        (plan_pair's points with both predicted amplitudes in BAND8, the bottom steps planned in round 1)}; below
+        {fi: plan_pair's other points (P admits those inside the surveyed x range, R10c.4 item 5)}; points at or
+        above a drive that overloaded or clipped are left out of both; cost {fi: {'lock', 'win', 'lock_bias'}}
+        (_cad); provisional (R10c.4 item 6); gp {'part', 'fi', 'topups'} for G-P (R10c.6 item 3)."""
+        lo, hi = ocal_fit.BAND8
+        cands, below, cost = {}, {}, {}
+        for fi in fis:
+            cl, bl = [], []
+            for (name, c8), (v0, i0) in sorted(self.cands(fi).items()):
+                pp = plan_pair(v0, i0, {})
+                for k in sorted(pp):
+                    a = LADDER[k]
+                    for (c5, c6) in pp[k]:
+                        lim = self.limits.get((fi, 0, name, c8, c5, c6))
+                        if lim is not None and a >= lim - 1e-12:
+                            continue
+                        av, ai = v0 * a * 2 ** c5, i0 * a * 2 ** c6
+                        p = {'part': name, 'c8': c8, 'c5': c5, 'c6': c6, 'drive': a, 'kind': 'ladder', 'av': av, 'ai': ai}
+                        (cl if lo <= av <= hi and lo <= ai <= hi else bl).append(p)
+            cl += [{k: b[k] for k in ('part', 'c8', 'c5', 'c6', 'drive', 'kind', 'av', 'ai', 'code')}
+                   for b in self.bottoms.get(fi, [])]
+            cands[fi], below[fi] = cl, bl
+            tl, tw = self._cad(fi, 0)
+            cost[fi] = {'lock': tl, 'win': tw, 'lock_bias': self._cad(fi, 1)[0]}
+        read = sorted({p for (p, f) in self.read8})
+        return {'fis': list(fis), 'parts': list(parts), 'read': read,
+                'bias_parts': [p.name for p in self.plan.singles() if self.plan.bias_part(p)],
+                'cands': cands, 'below': below, 'cost': cost, 'provisional': provisional, 'gp': gp}
+
+    def _set_r2(self, res, fis):
+        for fi in fis:
+            self.r2locks[fi] = _norm_locks(res[fi].get('locks'))
+            self.r2bias[fi] = _norm_locks(res[fi].get('bias'))
+
+    def plan_time(self, locks, bias, fis, n_ins, n_auto=0, n_term=0, tops=None, drift_fis=(), bias_parts=0):
+        """Meter time (low, high) in s (R10c.12 item 6): the sum over P's lock lists {fi: [lock]} (locks, bias) of
+        the run's own median lock and window time per frequency (_cad; T_LOCK_FI / T_WIN before any; every lock
+        with its restart) + one window per autoranged record (n_auto) and per autoranged terminal reading
+        (n_term) (18a.5) + the top steps and bisection ({fi: number of locks}) + the bias pass's STEADY (per bias
+        part one per frequency change and one for bias off, T_STEADY [J]) + the drift sets (DRIFT_N locks of two
+        windows per fi) + n_ins part changes of PART_CHANGE_S."""
+        t = 0.0
+        for fi in fis:
+            tl, tw = self._cad(fi, 0)
+            tlb, twb = self._cad(fi, 1)
+            t += sum(tl + tw * (lk['w'] - 1) for lk in locks.get(fi, []))
+            t += sum(tlb + twb * (lk['w'] - 1) for lk in bias.get(fi, []))
+            t += (tops or {}).get(fi, 0) * tl
+        for fi in drift_fis:
+            tl, tw = self._cad(fi, 0)
+            t += DRIFT_N * (tl + tw)
+        t += (n_auto + n_term) * T_WIN
+        t += bias_parts * (len(fis) + 1) * T_STEADY
+        return t + n_ins * PART_CHANGE_S[0], t + n_ins * PART_CHANGE_S[1]
+
+    def _r2_time(self, parts, fis, with_end=True):
+        """(low, high) of round 2's rest for the single parts `parts` (names) at fis, with the end 1K."""
+        names = set(parts)
+        locks = {fi: [lk for lk in self.r2locks.get(fi, []) if lk['part'] in names] for fi in fis}
+        bias = {fi: [lk for lk in self.r2bias.get(fi, []) if lk['part'] in names] for fi in fis}
+        ins = {lk['part'] for v in locks.values() for lk in v} | {lk['part'] for v in bias.values() for lk in v}
+        nb = len({lk['part'] for v in bias.values() for lk in v})
+        n = len(ins) + (1 if with_end else 0)
+        return self.plan_time(locks, bias, fis, n, n_auto=n, drift_fis=fis if with_end else (), bias_parts=nb)
+
+    def _noise(self, r8):
+        """{fi: {comp: ocal_fit.noise_laws result}} at the plan's frequencies read so far: one fit serves the
+        printout and P (plan_run's plan['noise'])."""
+        return {fi: {comp: ocal_fit.noise_laws(r8, fi, comp) for comp in ocal_fit.COMPS}
+                for fi in self.plan.fis if fi in r8.fis}
+
+    def _noise_lines(self, nl):
+        lines = []
+        for fi in sorted(nl):
+            for comp in ocal_fit.COMPS:
+                for line in nl[fi][comp]['lines']:
+                    lines.append('fi %d (%d Hz) %s: %s' % (fi, FREQ_HZ[fi], comp, line))
+        return lines
+
+    def _provisional(self):
+        """After a round-1 single part (R10c.4 item 6): the noise fit so far and a provisional round-2 time."""
+        if self.locked:
+            self._release()
+        r8 = self._r8()
+        nl = self._noise(r8)
+        for line in self._noise_lines(nl):
+            self._say(line)
+        singles = [p.name for p in self.plan.singles()]
+        fis = [fi for fi in self.plan.fis if fi in r8.fis]
+        if not fis:
+            return
+        res = ocal_fit.plan_run(r8, dict(self._plan_args(singles, fis, provisional=True), noise=nl), TARGETS,
+                                FI_CAP_S)
+        self._set_r2(res, fis)
+        lo, hi = self._r2_time(singles, fis)
+        self._say('provisional round-2 time (parts not read yet: the 1K\'s window factor and the law envelope): '
+                  '%.0f .. %.0f s (%.2f .. %.2f h)' % (lo, hi, lo / 3600.0, hi / 3600.0))
+
+    def _drift_sets(self, r8, fis):
+        """{fi: drift_set of the 1K's repeat subset} with each point's predicted lock variance taken as the mean
+        of its survey locks' variances (window formula / windows, parse_run8's lock var) [J]."""
+        ref = self.plan.parts[0].name
+        out = {}
+        sv = self.survey_by_part.get(ref, {})
+        for fi in fis:
+            keys = {tuple(k) for k in sv.get(str(fi), {}).get('repeat', [])}
+            var = {}
+            for lk in r8.locks:
+                if lk.fi == fi and lk.bias == 0 and lk.part == ref:
+                    k = (fi, 0, lk.part, lk.c8, lk.c5, lk.c6, round(lk.drive, 9))
+                    if k in keys:
+                        var.setdefault(k, []).append(lk.var)
+            pts = [{'part': k[2], 'c8': k[3], 'c5': k[4], 'c6': k[5], 'drive': k[6], 'var': sum(v) / len(v)}
+                   for k, v in sorted(var.items())]
+            out[str(fi)] = drift_set(pts, DRIFT_N)
+        return out
+
+    def _decision(self, lines):
+        """Prints the lines and the GO / STOP prompt (R10c.5 item 5) through the prompt function; GO returns,
+        anything else raises PlanStop."""
+        if self.locked:
+            self._release()
+        for line in lines + [PROMPT_GO]:
+            self._say(line)
+        ans = self.prompt(DECISION, False)
+        self._log(event='decision', answer=ans)
+        if ans != 'GO':
+            raise PlanStop('stopped at the plan point (STOP); the state is kept, round 2 starts at the resume')
+
+    def plan_point(self, base):
+        """R10c.5: after round 1, released: the noise fit and P on all survey data, `<base>-plan.json` (mode x),
+        the printout (round 1, noise fit, power; per fi round 1's reach, the round-2 locks, windows and time; the
+        frequencies P cannot bring to the limits within FI_CAP_S; the bias pass, drift sets, insertions, totals),
+        the state set to round 2, then GO / STOP."""
+        if self.locked:
+            self._release()
+        self.ctx = {'step': 'plan point'}
+        st = self.state
+        r8 = self._r8()
+        nr1 = len([i for i in st['insertions'] if i.get('stage') == 'r1'])
+        lines = ['round 1: %d insertions, meter time %.0f s (%.2f h)' % (nr1, st['r1_elapsed'], st['r1_elapsed'] / 3600.0)]
+        nl = self._noise(r8)
+        lines += self._noise_lines(nl)
+        lines.append('host power source seen: %s' % ', '.join(st.get('power_seen', [])))
+        fis = list(self.plan.fis)
+        singles = [p.name for p in self.plan.singles()]
+        res = ocal_fit.plan_run(r8, dict(self._plan_args(singles, fis), noise=nl), TARGETS, FI_CAP_S)
+        self._set_r2(res, fis)
+        ok = [fi for fi in fis if res[fi]['ok']]
+        for fi in fis:
+            lines += ['fi %d (%d Hz): %s' % (fi, FREQ_HZ[fi], line) for line in res[fi].get('lines', [])]
+            lk = self.r2locks[fi]
+            lo, _ = self.plan_time({fi: lk}, {}, [fi], 0)
+            lines.append('fi %d (%d Hz): round 2 level locks %d, windows %d, %.0f s'
+                         % (fi, FREQ_HZ[fi], len(lk), sum(x['w'] for x in lk), lo))
+        for fi in fis:
+            if fi not in ok:
+                lines.append('fi %d (%d Hz): P does not bring it to the limits within %.0f h of meter time (its cheapest '
+                             'plan above); left out of round 2 and not written, unless named with --fi at a resume'
+                             % (fi, FREQ_HZ[fi], FI_CAP_S / 3600.0))
+        for fi in ok:
+            b = self.r2bias[fi]
+            lo, _ = self.plan_time({}, {fi: b}, [fi], 0)
+            lines.append('fi %d (%d Hz): bias pass %d locks over %d parts, %.0f s'
+                         % (fi, FREQ_HZ[fi], len(b), len({x['part'] for x in b}), lo))
+        drift = self._drift_sets(r8, ok)
+        for fi in ok:
+            lines.append('fi %d (%d Hz): drift set of the end 1K, %d points x 2 windows' % (fi, FREQ_HZ[fi],
+                                                                                           len(drift[str(fi)])))
+        for fi in fis:
+            missing = sorted({'%s%d' % c for c in BOTTOM_CODES} - {b['code'] for b in self.bottoms.get(fi, [])})
+            if missing:
+                lines.append('fi %d (%d Hz): bottom step not planned (no part reaches it): %s'
+                             % (fi, FREQ_HZ[fi], ', '.join(missing)))
+        lo, hi = self._r2_time(singles, ok)
+        nins = len({lk['part'] for fi in ok for lk in self.r2locks[fi] + self.r2bias[fi]}) + 1
+        lines.append('round 2: %d insertions (part changes %.0f .. %.0f s each); total %.0f .. %.0f s (%.2f .. %.2f h)'
+                     % (nins, PART_CHANGE_S[0], PART_CHANGE_S[1], lo, hi, lo / 3600.0, hi / 3600.0))
+        r1 = st['r1_elapsed']
+        lines.append('the whole run: %.0f .. %.0f s (%.2f .. %.2f h)' % (r1 + lo, r1 + hi, (r1 + lo) / 3600.0,
+                                                                         (r1 + hi) / 3600.0))
+        doc = {'base': st['base'], 'seed': self.seed, 'r1_elapsed': r1, 'fis_ok': ok,
+               'fis_not': [fi for fi in fis if fi not in ok],
+               'locks': {str(fi): self.r2locks[fi] for fi in fis}, 'bias': {str(fi): self.r2bias[fi] for fi in fis},
+               'drift': drift, 'r2_total': [lo, hi], 'lines': lines}
+        name = base + '-plan.json'
+        text = json.dumps(doc, sort_keys=True, allow_nan=False)
+        with open(name, 'x') as fh:
+            fh.write(text)
+        self.plan_doc = json.loads(text)
+        st.update({'round': 2, 'plan_file': os.path.basename(name),
+                   'plan_file_sha256': hashlib.sha256(text.encode()).hexdigest(), 'r2_fis': ok, 'r2_total': hi,
+                   'r2_elapsed': 0.0, 'not_written': [fi for fi in fis if fi not in ok]})
+        self._save_state(base)
+        self._log(event='plan point', fis_ok=ok, r2_total=[lo, hi])
+        self._decision(lines)
+
+    def _runaway(self, rest):
+        """The runaway guard (R10c.5, D44): when round 2's elapsed time plus the re-planned remaining time exceeds
+        the total printed (its high end) by more than RUNAWAY_S, a new printout and the GO / STOP prompt; GO
+        takes the new total as the printed one [J]."""
+        st = self.state
+        lo, hi = self._r2_time(rest, st['r2_fis'])
+        el = st.get('r2_elapsed', 0.0)
+        self._log(event='runaway guard', elapsed=el, remaining=[lo, hi], printed=st['r2_total'])
+        if el + hi <= st['r2_total'] + RUNAWAY_S:
+            return
+        lines = ['runaway guard: round 2 has taken %.0f s; the re-planned rest is %.0f .. %.0f s; together more than '
+                 'the %.0f s printed by over %.0f s' % (el, lo, hi, st['r2_total'], RUNAWAY_S)]
+        for fi in st['r2_fis']:
+            lk = [x for x in self.r2locks.get(fi, []) if x['part'] in set(rest)]
+            lines.append('fi %d (%d Hz): %d level locks still planned' % (fi, FREQ_HZ[fi], len(lk)))
+        self._decision(lines)
+        st['r2_total'] = el + hi
+        self._save_state(os.path.join(self._outdir, st['base']))
+
+    def _replan(self, rest):
+        """P on all data so far for the round-2 parts still to come (R10c.6 item 6)."""
+        fis = self.state['r2_fis']
+        if not rest or not fis:
+            return
+        res = ocal_fit.plan_run(self._r8(), self._plan_args(rest, fis), TARGETS, FI_CAP_S)
+        self._set_r2(res, fis)
+        for fi in fis:
+            for line in res[fi].get('lines', []):
+                self._say('re-plan fi %d (%d Hz): %s' % (fi, FREQ_HZ[fi], line))
+
     # -- the run ---------------------------------------------------------------------------------------
+    def _round1(self, base):
+        done = {i['index'] for i in self.state['insertions'] if i.get('stage') == 'r1'}
+        for idx, part in enumerate(self.plan.round1()):
+            if idx in done:
+                continue
+            el = self.insertion(part, 'r1', idx)
+            self._write_insertion(base, idx, part, 'r1', el)
+            if part.single():
+                self._provisional()
+
+    def _round2(self, base):
+        st = self.state
+        done = {i['part'] for i in st['insertions'] if i.get('stage') == 'r2'}
+        if self.fi_list is not None and st.get('r2_fis') != self.fi_list:
+            st['r2_fis'] = list(self.fi_list)
+            st['not_written'] = [fi for fi in self.plan.fis if fi not in self.fi_list]
+            self._log(event='round-2 frequencies', fis=self.fi_list)
+            self._save_state(base)
+        names = [p.name for p in self.plan.singles()]
+        if done:
+            self._replan([n for n in names if n not in done])
+        for k, part in enumerate(self.plan.singles()):
+            if part.name in done:
+                continue
+            has = any(lk['part'] == part.name for fi in st['r2_fis']
+                      for lk in self.r2locks.get(fi, []) + self.r2bias.get(fi, []))
+            if not has:
+                continue
+            idx = self._next_index()
+            self.gp_rest = [n for n in names[k + 1:] if n not in done]
+            el = self.insertion(part, 'r2', idx)
+            failed = list(self.gp_failed)
+            self._write_insertion(base, idx, part, 'r2', el)
+            if failed:
+                raise Stopped('G-P fails: %s; the owner decides (the insertion files are kept)'
+                              % '; '.join('%s at fi %d (%s)' % (g['part'], g['fi'], g['why']) for g in failed))
+            rest = [n for n in names[k + 1:] if n not in done]
+            self._replan(rest)
+            self._runaway(rest)
+
+    def _end(self, base):
+        if any(i.get('stage') == 'end' for i in self.state['insertions']):
+            return
+        part = self.plan.end_part()
+        idx = self._next_index()
+        el = self.insertion(part, 'end', idx)
+        self._write_insertion(base, idx, part, 'end', el)
+
     def run8(self, outdir, stamp, state=None):
-        """The whole sweep run (with state: its continuation after resume_check); the restore runs in
-        `finally`. Returns the RUNFILE dict when every insertion is done; raises Stopped or Aborted."""
+        """The whole run (with state: its continuation after resume_check); the restore runs in `finally`
+        (R10c.2): the warm-up at every session start (the link check at a resume), round 1, the plan point,
+        round 2 with the re-plans and the runaway guard, the end 1K, the re-measurement when given. Returns
+        the RUNFILE dict when the end 1K is done; raises PlanStop, Stopped or Aborted."""
         if self.found is None:
             raise RuntimeError('check() first')
         base = os.path.join(outdir, state['base'] if state else 'LC1020E-%s-%s' % (self.uid, stamp))
+        self._outdir = outdir
         try:
             try:
                 oi = self.m.ocal_info()
                 if state is None:
-                    self.new_state(base)
+                    self.new_state(base, stamp)
                 slots = b''
                 for b in self.state['backups']:
                     if b.endswith('.ocal'):
@@ -2113,22 +3007,14 @@ class SweepCollector(Collector):
                         self.bias_limit = struct.unpack_from('<H', secs[lc1020e.SID_BIAS], 0)[0]
                 self._log(event='active record', bytes=len(self.active) if self.active else 0, crc=oi.crc)
                 self._prepare()
-                done = {i['index'] for i in self.state['insertions'] if i.get('round', 0) == 0}
-                if state is not None:
-                    self.warmup(self.plan.parts[0])
-                for idx, part in enumerate(self.plan.parts):
-                    if idx in done:
-                        continue
-                    self.insertion(part)
-                    self._write_insertion(base, idx, part)
-                    if len([i for i in self.state['insertions'] if i.get('round', 0) == 0]) == RECHECK_INSERTIONS:
-                        est = self.plan_time()
-                        self._log(event='time check', estimate_h=est / 3600.0, approved_h=self.plan.approved_h)
-                        if est > self.plan.approved_h * 3600.0 * STOP_FACTOR:
-                            raise Stopped('D32: with the noise of the first insertions the singles need about %.1f h, '
-                                          'more than the approved %.1f h by more than 10 %%; the insertion files are '
-                                          'kept: approve the time (--approved-hours) and resume'
-                                          % (est / 3600.0, self.plan.approved_h))
+                ref = self.plan.parts[0]
+                self.warmup(ref, link=state is not None)
+                self.prechecked = ref.name
+                if self.state['round'] == 1:
+                    self._round1(base)
+                    self.plan_point(base)
+                self._round2(base)
+                self._end(base)
                 if self.remeasure:
                     self._remeasure(base)
                 self.ctx = {'step': 'end'}
@@ -2139,7 +3025,7 @@ class SweepCollector(Collector):
                 self.abort = 'interrupted'
             except Stopped as e:
                 self.abort = str(e)
-                self.stopped = True
+                self.stopped = type(e)
             except (Aborted, NotAllowed) as e:
                 self.abort = str(e)
             except lc1020e.MeterError as e:
@@ -2149,54 +3035,67 @@ class SweepCollector(Collector):
                 self.restore()
         if self.abort:
             self._log(event='aborted', reason=self.abort, restore_failures=self.restore_failures)
-            if self.stopped:
-                raise Stopped(self.abort)
+            if self.stopped is not None:
+                raise self.stopped(self.abort)
             raise Aborted(self.abort)
         return self.runfile8()
 
-    def runfile8(self):
-        """The final RUNFILE: the insertion files' windows and records merged in order (R8c.7 item 6)."""
-        wins, autos = [], []
-        for ins in self.state['insertions']:
-            wins += ins.get('_windows', [])
-            autos += ins.get('_autos', [])
+    def _runfile(self, wins, autos):
         parts = {p.name: {'kind': p.kind, 'value': p.value, 'uncertainty': p.uncertainty, 'sum_of': p.sum_of}
                  for p in self.plan.parts if p.kind not in ('short', 'open')}
+        gps = {}
+        for row in [r for i in self.state['insertions'] for r in i.get('_gp_scale', [])] + _gp_rows(self.gp_scale_now):
+            gps[(row['fi'], row['part'])] = row          # a later insertion's scale of the part and fi replaces
         return {'format': 'ocal8', 'parts': parts, 'windows': wins, 'autos': autos,
+                'gp_scale': [gps[k] for k in sorted(gps)],
                 'active_record': self.active.hex() if self.active else None, 'remeasured': sorted(self.remeasured),
                 'meta': {'time': int(self.unix_time) & MASK32, 'note': self.note},
                 'collector': {'uid': self.uid, 'firmware': self.info.firmware, 'capabilities': self.info.capabilities,
                               'plan': self.plan.as_dict(), 'found': self.found, 'backups': self.state['backups'],
+                              'seed': self.seed, 'r2_fis': self.state.get('r2_fis'),
+                              'not_written': self.state.get('not_written', []),
+                              'plan_file': self.state.get('plan_file'),
                               'insertions': [{k: v for k, v in i.items() if not k.startswith('_')}
                                              for i in self.state['insertions']]}}
 
-    # -- re-measurement (R8b.4) -----------------------------------------------------------------------
+    def runfile8(self):
+        """The final RUNFILE: the insertion files' windows and records merged in order (R8c.7 item 6), with the
+        round-2 frequencies and those not written (R10c.5 item 3)."""
+        wins, autos = [], []
+        for ins in self.state['insertions']:
+            wins += ins.get('_windows', [])
+            autos += ins.get('_autos', [])
+        return self._runfile(wins, autos)
+
+    # -- re-measurement (R8b.4, R10a.4 item 8) --------------------------------------------------------
     def _remeasure(self, base):
-        """The fit's re-measure items (ocal_fit --report JSON, 'remeasure' per fi, each with its fi): per
-        part named, one re-insertion (round r), at each item's fi: 'sweeps' (the pairs, 4 sweeps; warm_s
-        at the fi first), 'bias' (the bias sweeps), 'cells' (those cells at that many windows), 'ladder6'
-        (the ladder 2^(1/6)), 'sum' (one up sweep), 'targeted' (the targeted steps of the codes);
-        'none' items are reported only."""
+        """The fit's re-measure items (ocal_fit --report JSON, 'remeasure' per fi, each with its fi): per part
+        named, one re-insertion (round r), at each item's fi, one lock per point with the lock rules of R10c.6
+        (pass 'L', bias 'B'): 'sweeps' (every plan_pair point of the pairs; warm_s at the fi first), 'bias' (the
+        same under bias 0.5 V), 'cells' (those cells' points, the item's windows per lock, else one, R10.4),
+        'ladder6' (plan_pair over the ladder 2^(1/6)), 'sum' (_sum_locks), 'targeted' (the top steps of the
+        codes); 'none' items are reported only."""
         self.round = max([0] + [i.get('round', 0) for i in self.state['insertions']]) + 1
-        byname = {p.name: p for p in self.plan.parts}
-        order = [p.name for p in self.plan.parts]
+        byname = {p.name: p for p in self.plan.round1()}
+        order = [p.name for p in self.plan.round1()]
         work = {}
         for it in self.remeasure:
             parts = list(it.get('parts') or [])
             if it['what'] == 'targeted':
-                tp = targeted_plan(self.cands(it['fi']), self.n0_of(it['fi']))
+                tp = targeted_plan(self.cands(it['fi']), {})
                 for code in it.get('codes', []):
-                    for kind in ('top', 'floor'):
-                        e = tp.get((code[0], int(code[1:]), kind))
-                        if e:
-                            parts.append(e[0][0])
+                    e = tp.get((code[0], int(code[1:]), 'top'))
+                    if e:
+                        parts.append(e[0][0])
             for p in parts:
                 if p in byname and it['what'] != 'none':
                     work.setdefault(p, []).append(it)
-        idx = len(self.plan.parts)
         for name in sorted(work, key=order.index):
             part = byname[name]
+            idx = self._next_index()
+            self.ins_idx = idx
             self.ctx = {'part': name, 'insertion': part.insertion, 'round': self.round}
+            t0 = self.clock.now()
             self._check_part(part)
             for it in work[name]:
                 fi = it['fi']
@@ -2206,49 +3105,64 @@ class SweepCollector(Collector):
                 v0, i0 = per_volt(a, a['c8'])
                 self.read8[(name, fi)] = (v0, i0, a['c8'])
                 pairs = [p[1] for p in it.get('pairs', []) if p[0] == name] or pair_c8s(part, a['c8'])
-                if self.locked:
-                    self._release()
-                self._set('frequency', fi)
-                self._set('level', LEVEL_WORD)
-                if it.get('warm_s'):
-                    t0 = self.clock.now()
-                    while self.clock.now() - t0 < it['warm_s']:
-                        self._raw()
-                        self.clock.sleep(WARM_PERIOD)
                 what = it['what']
-                if what == 'sweeps':
-                    self._sweeps(part, fi, 0, pairs)
-                elif what == 'bias':
+
+                def points(ladder, cells=None, w=1):
+                    out = []
+                    for c8 in pairs:
+                        pv0, pi0 = v0, i0 * 10.0 ** (c8 - a['c8'])
+                        pp = plan_pair(pv0, pi0, {}, ladder)
+                        for k in sorted(pp):
+                            for (c5, c6) in pp[k]:
+                                if cells is None or (c5, c6) in cells:
+                                    out.append({'part': name, 'c8': c8, 'c5': c5, 'c6': c6, 'drive': ladder[k],
+                                                'kind': 'ladder', 'w': w})
+                    return out
+                if what == 'bias':
+                    if self.locked:
+                        self._release()
+                    self._set('frequency', fi)
                     if self._set_bias(1, fi):
                         self._auto(part, fi, 1)
-                        self._sweeps(part, fi, 1, pairs)
+                        self.stay += 1
+                        self.stay_t0 = self.clock.now()
+                        self._run_queue(points(LADDER), fi, 1, 'B', -1)
+                        if self.locked:
+                            self._release()
                     self._set_bias(0, fi)
+                    self.remeasured.add(fi)
+                    continue
+                self._open_stay(fi)
+                if it.get('warm_s'):
+                    t1 = self.clock.now()
+                    while self.clock.now() - t1 < it['warm_s']:
+                        self._raw()
+                        self.clock.sleep(WARM_PERIOD)
+                if what == 'sweeps':
+                    locks = points(LADDER)
                 elif what == 'cells':
                     cells = {(int(c[1]), int(c[3])) for c in it.get('lock_cells', [])}
-                    old = dict(self.raised)
-                    for (c5, c6) in cells:
-                        self.raised[(fi, c5, c6)] = it.get('windows') or RAISE_STEPS[-1]
-                    self._sweeps(part, fi, 0, pairs, only_cells=cells, targeted=False)
-                    self.raised = old
+                    locks = points(LADDER, cells, int(it.get('windows') or 1))
                 elif what == 'ladder6':
-                    self._sweeps(part, fi, 0, pairs, ladder=LADDER6, targeted=False)
+                    locks = points(LADDER6)
                 elif what == 'sum':
-                    pp = plan_pair(v0, i0, self.n0_of(fi))
-                    for k in sorted(pp):
-                        self._step(part, a['c8'], LADDER[k], pp[k], fi, 0, 'sum', -1, 'up')
+                    locks = self._sum_locks(a)
                 elif what == 'targeted':
-                    tp = targeted_plan(self.cands(fi), self.n0_of(fi))
+                    tp = targeted_plan(self.cands(fi), {})
+                    locks = []
                     for code in it.get('codes', []):
-                        for kind in ('top', 'floor'):
-                            e = tp.get((code[0], int(code[1:]), kind))
-                            if e and e[0][0] == name:
-                                for r, d in enumerate(SWEEP_DIRS):
-                                    self._step(part, e[0][1], e[1], [e[2]], fi, 0, kind, r, d)
+                        e = tp.get((code[0], int(code[1:]), 'top'))
+                        if e and e[0][0] == name:
+                            locks.append({'part': name, 'c8': e[0][1], 'c5': e[2][0], 'c6': e[2][1], 'drive': e[1],
+                                          'kind': 'top', 'w': 1, 'code': code})
+                else:
+                    locks = []
+                self._run_queue(locks, fi, 0, 'S' if what == 'sum' else 'L', -1)
                 self.remeasured.add(fi)
                 if self.locked:
                     self._release()
-            self._write_insertion(base, idx, part)
-            idx += 1
+                self._expect8(fi, LEVEL_WORD, 0)
+            self._write_insertion(base, idx, part, 'remeasure', self.clock.now() - t0)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -2331,9 +3245,15 @@ def make_ask(where):
 
 
 def make_ask8(where):
-    """The prompt of the sweep run (Part8): the part and where it is taken (--where); the 1 ohm and 10
-    ohm soldered or screwed, no spring clips; nothing touched during the insertion (R8c.9 item 5)."""
+    """The prompt of the calibration run (Part8): the part and where it is taken (--where); the 1 ohm and 10
+    ohm soldered or screwed, no spring clips; nothing touched during the insertion (R8c.9 item 5). For the
+    plan point's DECISION it reads GO or STOP and returns it (R10c.5 item 5)."""
     def ask_part(part, again):
+        if part.kind == 'decision':
+            while True:
+                ans = input('GO or STOP: ').strip().upper()
+                if ans in ('GO', 'STOP'):
+                    return ans
         if part.kind == 'short':
             what = 'insert the short bar (insertion %d)' % part.insertion
         elif part.kind == 'open':
@@ -2345,6 +3265,7 @@ def make_ask8(where):
             if part.role in ('1R', '10R', '0R1'):
                 what += '; soldered or screwed with short leads, no spring clips'
         input('%s; do not touch the leads or the part until the next prompt; then press Enter: ' % what)
+        return None
     return ask_part
 
 
@@ -2376,6 +3297,14 @@ def _sum_of(val):
     return [a, b]
 
 
+def _fi_list(val):
+    """--fi LIST: frequency indices 0..5 (FREQ_HZ order), comma-separated, each once."""
+    out = [int(x) for x in val.split(',')]
+    if not out or len(set(out)) != len(out) or not all(0 <= f <= 5 for f in out):
+        raise ValueError(val)
+    return out
+
+
 def parse_args(argv):
     ap = argparse.ArgumentParser(description='host collector of the own calibration area (the calibration run)')
     ap.add_argument('outdir', metavar='OUTDIR')
@@ -2386,12 +3315,13 @@ def parse_args(argv):
     ap.add_argument('--where', action='append', default=[], metavar='NAME=TEXT')
     ap.add_argument('--visits', action='store_true', help='the revision-5 run (no sweeps, GAIN only)')
     ap.add_argument('--coverage', action='append', default=[], metavar='NAME=OHMS',
-                    help='sweep run: 1 ohm, 10 ohm, 1 Mohm, 10 Mohm (and 0.1 ohm), not anchors')
-    ap.add_argument('--sum', action='append', default=[], metavar='NAME=A+B', help='sweep run: a series sum, held out')
-    ap.add_argument('--capacitor', action='append', default=[], metavar='NAME=FARAD', help='sweep run: report only')
-    ap.add_argument('--approved-hours', type=float, default=None, help='sweep run: approved meter time (D31, 78)')
-    ap.add_argument('--resume', metavar='STATE', help='sweep run: continue from the state file')
-    ap.add_argument('--remeasure', metavar='REPORT', help='sweep run with --resume: the fit report (JSON) lists')
+                    help='1 ohm, 10 ohm, 1 Mohm, 10 Mohm (and 0.1 ohm), not anchors')
+    ap.add_argument('--sum', action='append', default=[], metavar='NAME=A+B', help='a series sum, held out')
+    ap.add_argument('--capacitor', action='append', default=[], metavar='NAME=FARAD', help='report only')
+    ap.add_argument('--resume', metavar='STATE', help='continue a stopped run from its state file')
+    ap.add_argument('--fi', metavar='LIST', help='with --resume after the plan point: the frequency indices of round 2 '
+                    '(comma-separated, 0..5 = 100, 120, 1000, 10000, 100000, 60 Hz); the others are not written')
+    ap.add_argument('--remeasure', metavar='REPORT', help='with --resume: the fit report (JSON) lists')
     a = ap.parse_args(argv)
     res = []
     for s in a.resistor:
@@ -2410,10 +3340,18 @@ def parse_args(argv):
     allnames = names + [n for n, _ in a.coverage_parts + a.sum_parts + a.cap_parts]
     if not res or len(set(allnames)) != len(allnames) or any(n in ('short', 'open') for n in allnames):
         ap.error('--resistor at least once; every NAME unique, not short / open')
-    if a.visits and (a.coverage_parts or a.sum_parts or a.cap_parts or a.resume or a.remeasure):
+    if a.visits and (a.coverage_parts or a.sum_parts or a.cap_parts or a.resume or a.remeasure or a.fi):
         ap.error('--visits takes --resistor parts only')
     if a.remeasure and not a.resume:
         ap.error('--remeasure needs --resume STATE')
+    a.fi_list = None
+    if a.fi is not None:
+        if not a.resume:
+            ap.error('--fi needs --resume STATE (it names round 2\'s frequencies after the plan point)')
+        try:
+            a.fi_list = _fi_list(a.fi)
+        except ValueError:
+            ap.error('--fi %r: frequency indices 0..5, comma-separated, each once' % a.fi)
     for n, (x, y) in a.sum_parts:
         if x not in names + [m for m, _ in a.coverage_parts] or y not in names + [m for m, _ in a.coverage_parts]:
             ap.error('--sum %s: A and B are --resistor or --coverage names' % n)
@@ -2427,8 +3365,6 @@ def parse_args(argv):
         ap.error('--uncertainty finite > 0')
     if a.note is not None and (len(a.note) > 28 or not all(32 <= ord(c) < 127 for c in a.note)):
         ap.error('--note at most 28 printable ASCII characters')
-    if a.approved_hours is not None and not (math.isfinite(a.approved_hours) and a.approved_hours > 0):
-        ap.error('--approved-hours finite > 0')
     return a, res
 
 
@@ -2443,7 +3379,7 @@ def parts8(a, res):
 
 
 def main8(a, res):
-    """The sweep run of the command line (OWN_CAL_DESIGN revision 8)."""
+    """The calibration run of the command line (OWN_CAL_DESIGN revision 10c on revision 8)."""
     import time
     stamp = time.strftime('%Y%m%d-%H%M%S')
     note = a.note if a.note is not None else 'ocal_run ' + stamp
@@ -2453,9 +3389,8 @@ def main8(a, res):
         with open(a.resume) as fh:
             state = json.load(fh)
         outdir = os.path.dirname(os.path.abspath(a.resume))
-    approved = a.approved_hours if a.approved_hours is not None else (state['approved_h'] if state else APPROVED_H)
     try:
-        plan = Plan8(parts8(a, res), approved_h=approved)
+        plan = Plan8(parts8(a, res))
     except ValueError as e:
         print('refused: %s' % e)
         return 1
@@ -2479,18 +3414,19 @@ def main8(a, res):
         print('no meter: %s' % e)
         return 1
     col = SweepCollector(meter, RealClock(), make_ask8(a.where_map), log, plan, note=note,
-                         unix_time=int(time.time()), shield=sigint_blocked, remeasure=remeasure)
+                         unix_time=int(time.time()), shield=sigint_blocked, remeasure=remeasure, out=print,
+                         power=power_source, fi_list=a.fi_list)
     try:
         try:
             if state is not None:
                 col.resume_check(outdir, state)
-                state['approved_h'] = approved
             info, st = col.check(outdir)
         except (Refused, lc1020e.MeterError) as e:
             print('refused: %s' % e)
             return 1
         print('meter %s, firmware %s; found frequency %d Hz, level index %d, bias index %d, range %d, speed %d'
               % (col.uid, info.firmware, st.frequency, col.found['level'], col.found['bias'], st.range, st.speed))
+        print('keep the computer on one power supply (the charger or the battery) for the whole run')
         if state is None:
             try:
                 for path, text in col.backup(outdir, stamp):
@@ -2509,8 +3445,9 @@ def main8(a, res):
             print('%s: %s' % ('stopped' if isinstance(e, Stopped) else 'aborted', e))
             for f in col.restore_failures:
                 print('restore failed: %s' % f)
-            print('state %s-state.json (resume with --resume); no RUNFILE yet' % base)
-            return 1
+            print('state %s-state.json; no RUNFILE yet; resume with python3 -I tools/ocal_run.py %s --resume '
+                  '%s-state.json%s' % (base, outdir, base, ' [--fi LIST]' if isinstance(e, PlanStop) else ''))
+            return status_of(e)
         try:
             ocal_fit.parse_run8(run)
         except ValueError as e:

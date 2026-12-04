@@ -203,7 +203,7 @@
                                                 @ except POWER_OFF
         .equ    ST_DEFER,       0xFF            @ handler result: the answer comes from the job
                                                 @ (or was made pending by job_answer already)
-        .equ    CAPS_ALL,       0x3FEFFFFF      @ capability bits 0..19 (bit 20, SETUP_LANGUAGE,
+        .equ    CAPS_ALL,       0x7FEFFFFF      @ capability bits 0..19 (bit 20, SETUP_LANGUAGE,
                                                 @ clear: English only), bit 21: SCREEN, LCR_SET,
                                                 @ HOLD, SETTINGS_SET, COMPARE_SET set directly
                                                 @ (revision 2), bits 22..24:
@@ -214,9 +214,16 @@
                                                 @ CAP_BOOTDIAG (boot.s, INFO 46..57, revision 17);
                                                 @ bit 28: CAP_OLEVEL (OCAL_LEVEL, ocal.s / meas.s);
                                                 @ bit 29: CAP_OCAL_OFFS (section id 6, the
-                                                @ amplitude correction, ocal.s, revision 8)
+                                                @ amplitude correction, ocal.s, revision 8);
+                                                @ bit 30: CAP_OCAL_GAIN2 (section id 9, the
+                                                @ gains as logarithms with the bias block,
+                                                @ OCAL_INFO bytes 27, 60, 61, ocal.s,
+                                                @ revision 10a)
         .if     (CAPS_ALL & CAP_OCAL_OFFS) == 0
         .error  "ctl.inc: CAPS_ALL lacks CAP_OCAL_OFFS"
+        .endif
+        .if     (CAPS_ALL & CAP_OCAL_GAIN2) == 0
+        .error  "ctl.inc: CAPS_ALL lacks CAP_OCAL_GAIN2"
         .endif
         .equ    ID_CAL_TABLES,  0xFFFE          @ SETTING_CHANGED id: words changed in the
                                                 @ calibration tables (value = their number)

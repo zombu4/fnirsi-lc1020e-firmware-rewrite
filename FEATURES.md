@@ -59,6 +59,12 @@ What the firmware does and how, part by part. The [README](README.md) has the sh
   says so in its MEASURE flags (byte 65 bit
   5). Records up to 8 KiB are written in one atomic step; firmware without the bit keeps using the
   per-range / per-gain part of such a record.
+- **Logarithmic gains** (section id 9 GAIN2 of the area, capability bit 30, `PROTOCOL.md` 16.1): the
+  per-range / per-gain calibration stored as 16-bit logarithms with an exponent per frequency, plus
+  separate corrections for readings under the 0.5 V bias, applied together with the amplitude
+  correction as one complex exponential. A table may carry the magnitude part only (id-6 valid bit
+  2, MEASURE byte 65 bit 7). `lc1020e.py update` refuses to install firmware without the bit while
+  such a record is active, unless `--downgrade BODY` first writes a record in the older format.
 - **DAC test amplitude** (`OCAL_LEVEL` 0x38, capability bit 28, `PROTOCOL.md` 16.6): while a code lock
   holds, the test signal can be set anywhere from 0.05 to 2.34 V (the DAC's whole range), for
   measurements of the signal chain such as where it clips. Every release of the lock brings the

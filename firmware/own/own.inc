@@ -582,6 +582,14 @@
                                                 @ OCAL_WRITE bodies up to 0x1FA0 bytes staged at
                                                 @ OCAL_STG, OCAL_INFO byte 26, MEASURE byte 65
                                                 @ bits 4..6, OCAL_RAW class bit 1 (I reference)
+        .equ    CAP_OCAL_GAIN2, 1 << 30         @ section id 9 GAIN2 of the own calibration
+                                                @ area (ocal.s, OWN_CAL_DESIGN.md R10a.8 with
+                                                @ R10c.10): the gains as i16 logarithms with a
+                                                @ per-frequency exponent and the 0.5 V bias
+                                                @ block, present / rejected bits of ids 0..15,
+                                                @ OCAL_INFO byte 27 (gain format) and bytes
+                                                @ 60, 61 (ids 8..15), id-6 valid bit 2 with
+                                                @ MEASURE byte 65 bit 7
 
 @ ============================================================================
 @ Our RAM: 0x20018000..0x2001DFFF (24 KiB above the vendor stack top 0x200163A8, below the
