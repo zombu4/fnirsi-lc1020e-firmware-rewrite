@@ -3298,32 +3298,54 @@ def make_ask(where):
     return ask_part
 
 
+def _ohms(s):
+    """A typed resistance: a number with an optional k (x 1e3) or M (x 1e6) suffix ('999.8', '0.9998k',
+    '1.002M', '1e6'); None when it is not one."""
+    t = s.strip().replace(' ', '')
+    mul = 1.0
+    if t[-1:] in ('k', 'K'):
+        mul, t = 1e3, t[:-1]
+    elif t[-1:] == 'M':
+        mul, t = 1e6, t[:-1]
+    try:
+        return float('%.12g' % (float(t) * mul))   # 0.9998k gives 999.8, not 999.8000000000001
+    except ValueError:
+        return None
+
+
 def ask_value(part, ask=input, say=print):
     """The actual value (ohm) of a resistor part at its first insertion: Enter keeps part.value (returns None);
-    not a number, or not > 0, is refused and asked again; a coverage part's value must keep its plan role
-    (coverage_role: within a factor 2 of 0.1, 1, 10 ohm, 1, 10 Mohm); a value outside half to twice the
-    command line's value (part.nominal) is asked twice (another part?). Returns the value given, or None."""
+    k / M suffixes allowed; not a number, or not > 0, is refused and asked again; a coverage part's value must
+    keep its plan role (coverage_role: within a factor 2 of 0.1, 1, 10 ohm, 1, 10 Mohm); a value outside half
+    to twice the command line's value (part.nominal) is asked once more: the same entry confirms it, a
+    different entry is taken as the new value and judged again, Enter starts over. Returns the value or None."""
+    prompt = '  actual value of %s in ohm (k / M allowed, e.g. 999.8 or 0.9998k), Enter keeps [%g]: ' % (
+        part.name, part.value)
+    s = ask(prompt).strip()
     while True:
-        s = ask('  actual value of %s in ohm (1e6 = 1 Mohm), Enter keeps [%g]: ' % (part.name, part.value)).strip()
         if not s:
             return None
-        try:
-            x = float(s)
-        except ValueError:
+        x = _ohms(s)
+        if x is None:
             say('    not a number: %r' % s)
+            s = ask(prompt).strip()
             continue
         if not (math.isfinite(x) and x > 0.0):
             say('    need a positive value')
+            s = ask(prompt).strip()
             continue
         if part.kind == 'coverage' and ocal_fit.coverage_role(x) != part.role:
-            say('    %g is not a %s coverage part (within a factor 2 of its value)' % (x, part.role))
+            say('    %g ohm is not a %s coverage part (within a factor 2 of its value)' % (x, part.role))
+            s = ask(prompt).strip()
             continue
         if not 0.5 * part.nominal <= x <= 2.0 * part.nominal:
-            say('    %g is not near %g: another part? enter it again to confirm, or a new value' % (x, part.nominal))
-            if ask('  actual value of %s, again: ' % part.name).strip() != s:
-                continue
+            say('    %g ohm is far from %g ohm: type it again to confirm, or type the right value' % (x, part.nominal))
+            s2 = ask('  actual value of %s: ' % part.name).strip()
+            if s2 and _ohms(s2) == x:
+                return x
+            s = s2 if s2 else ask(prompt).strip()
+            continue
         return x
-
 
 def make_ask8(where, ask=input, say=print):
     """The prompt of the calibration run (Part8): the part and where it is taken (--where); the 1 ohm and 10
