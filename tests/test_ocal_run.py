@@ -1602,25 +1602,47 @@ def h_off_insfile():
 def h_off_resume():
     """h-off-resume: a run stopped (Ctrl-C) at the fourth prompt and resumed gives the same windows and records
     as an uninterrupted run on the same model (apart from times and window numbers); a changed UID, firmware,
-    plan, active record CRC or insertion file is refused with nothing sent but INFO and OCAL_INFO."""
+    plan, active record CRC or insertion file is refused with nothing sent but INFO and OCAL_INFO. Every
+    resistor's actual value is asked once, at its first insertion (r10 given as 10.5 ohm, the others kept):
+    run A asks each single once; run B before the stop and after the resume asks disjoint sets covering them
+    (the resume restores r10's value from the state); the RUNFILE and parse_run8 carry 10.5, nominal 10."""
     names = None
+
+    def valued(inner, asked):
+        def p(part, again):
+            r = inner(part, again)
+            if part.ask_value:
+                asked.append(part.name)
+                return 10.5 if part.name == 'r10' else None
+            return r
+        return p
+    singles = sorted(n for n, k, _ in PARTS8 if k in ('anchor', 'coverage'))
     clock = FakeClock()
     mA = ModelMeter(clock, seed=7)
     dA = tempfile.mkdtemp(prefix='ocal_run_h8_')
-    colA, runA = _run8(mA, clock, plan8(names), dA)
+    askA, askB1, askB2 = [], [], []
+    colA, runA = _run8(mA, clock, plan8(names), dA, prompt=valued(stop_at(mA, None), askA))
+    check(sorted(askA) == singles, 'run A asked values of %r' % askA)
     clock = FakeClock()
     mB = ModelMeter(clock, seed=7)
     dB = tempfile.mkdtemp(prefix='ocal_run_h8_')
     try:
-        _run8(mB, clock, plan8(names), dB, prompt=stop_at(mB, 'r100'))
+        _run8(mB, clock, plan8(names), dB, prompt=valued(stop_at(mB, 'r100'), askB1))
         raise AssertionError('run B completed')
     except R.Aborted as e:
         check(str(e) == 'interrupted', str(e))
     st = _state_of(dB)
     check(len(st['insertions']) == 3, 'insertions before the stop %d' % len(st['insertions']))
+    check(st['actual'].get('r10') == 10.5, 'state actual %r' % st.get('actual'))
     clock2 = FakeClock()
     mB2 = ModelMeter(clock2, seed=7)
-    colB, runB = _run8(mB2, clock2, plan8(names), dB, state=st)
+    colB, runB = _run8(mB2, clock2, plan8(names), dB, state=st,
+                       prompt=valued(stop_at(mB2, None), askB2))
+    check(not set(askB1) & set(askB2) and sorted(askB1 + askB2) == singles, 'run B asked %r, after the resume %r'
+          % (askB1, askB2))
+    p10 = runB['parts']['r10']
+    check(p10['value'] == 10.5 and p10['nominal'] == 10.0 and runA['parts']['r10']['value'] == 10.5
+          and ocal_fit.parse_run8(runB).parts['r10']['value'] == 10.5, 'RUNFILE r10 %r' % p10)
     wa, wb = strip(runA['windows']), strip(runB['windows'])
     check(len(wa) == len(wb) and wa == wb, 'windows differ: %d / %d, first difference %r' % (
         len(wa), len(wb), next(((x, y) for x, y in zip(wa, wb) if x != y), None)))

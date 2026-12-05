@@ -1054,10 +1054,16 @@ def status_of(exc):
 class Part8(object):
     """A part of the sweep run: kind 'anchor' (value ohm, uncertainty), 'coverage' (role by value),
     'sum' (sum_of two singles), 'capacitor' (value farad), 'short' / 'open' (insertion 0 / 1); the end 1K
-    is an anchor with insertion 'end'; kind 'decision' is the GO / STOP question of the plan point."""
+    is an anchor with insertion 'end'; kind 'decision' is the GO / STOP question of the plan point.
+    nominal is the command line's value (the sealed plan, as_dict, the role, the order); value starts as it and
+    becomes the actual value the owner gives at the part's first insertion (SweepCollector._ask; a sum's value
+    is then the sum of its singles' values). ask_value is set by the collector before each prompt: True at a
+    resistor part's first insertion, when the prompt asks for the actual value."""
 
     def __init__(self, name, kind, value=None, uncertainty=0.001, sum_of=None, where='', insertion=0):
         self.name, self.kind, self.value, self.uncertainty = name, kind, value, uncertainty
+        self.nominal = value
+        self.ask_value = False
         self.sum_of, self.where, self.insertion = sum_of, where, insertion
         self.role = ocal_fit.coverage_role(value) if kind == 'coverage' else None
 
@@ -1077,7 +1083,7 @@ class Part8(object):
         return self.kind in ('anchor', 'coverage')
 
     def as_dict(self):
-        return {'name': self.name, 'kind': self.kind, 'value': self.value, 'uncertainty': self.uncertainty,
+        return {'name': self.name, 'kind': self.kind, 'value': self.nominal, 'uncertainty': self.uncertainty,
                 'sum_of': self.sum_of, 'insertion': self.insertion, 'role': self.role}
 
 
@@ -1106,7 +1112,7 @@ def order_parts(parts):
     out += [p for p in anchors if p is not first] + [cov[r] for r in ('1M', '10M')]
     out += [p for p in parts if p.kind == 'sum'] + [p for p in parts if p.kind == 'capacitor']
     out += [Part8('short', 'short', insertion=0), Part8('open', 'open'), Part8('short', 'short', insertion=1)]
-    out.append(Part8(first.name, 'anchor', first.value, first.uncertainty, where=first.where, insertion='end'))
+    out.append(Part8(first.name, 'anchor', first.nominal, first.uncertainty, where=first.where, insertion='end'))
     return out
 
 
@@ -1650,6 +1656,7 @@ class SweepCollector(Collector):
         self.plan_doc = None             # <base>-plan.json
         self.r2locks, self.r2bias = {}, {}
         self.seen_cells = None
+        self.actual = {}                 # part name -> actual value (ohm) given at its first insertion (state 'actual')
 
     # -- output ------------------------------------------------------------------------------------
     def _say(self, text):
@@ -1960,6 +1967,49 @@ class SweepCollector(Collector):
         return n
 
     # -- one insertion -----------------------------------------------------------------------------------
+    def _ask(self, part, again=False):
+        """Collector._ask. At a resistor part's first insertion of the run (anchor or coverage, no insertion of
+        it in the state yet) part.ask_value is True and the prompt returns its actual value in ohm, or None to
+        keep part.value (the command line's, or the value given at an insertion of it that did not complete);
+        _set_actual records it. Later insertions (round 2, the end 1K) do not ask."""
+        done = self.state['insertions'] if self.state else []
+        part.ask_value = part.single() and not any(i.get('part') == part.name for i in done)
+        if self.locked:
+            self._release()
+        self.ctx = {'part': part.name, 'insertion': part.insertion}
+        self._log(event='prompt', label=part.label(), again=again, ask_value=part.ask_value)
+        got = self.prompt(part, again)
+        if part.ask_value:
+            self._set_actual(part, part.value if got is None else got)
+        self._log(event='entered')
+        return self._raw()[0].window
+
+    def _set_actual(self, part, v):
+        """The actual value of a single part: finite > 0 and, for a coverage part, of its plan role (else
+        Aborted); kept in self.actual (the state's 'actual', saved with the next insertion) and applied."""
+        v = float(v)
+        if not (math.isfinite(v) and v > 0.0) or (part.kind == 'coverage' and ocal_fit.coverage_role(v) != part.role):
+            raise Aborted('%s: actual value %r refused (finite > 0%s)' % (
+                part.name, v, ', coverage role %s' % part.role if part.kind == 'coverage' else ''))
+        self.actual[part.name] = v
+        if self.state is not None:
+            self.state['actual'] = self.actual
+        self._log(event='actual value', part=part.name, ohm=v, nominal=part.nominal)
+        self._apply_actual()
+
+    def _apply_actual(self):
+        """Every single Part8 of the plan (the end 1K too) takes its actual value when given, else its nominal;
+        a sum with an actual value among its singles takes the sum of its singles' values (order_parts puts
+        the sums after every single)."""
+        val = {}
+        for p in self.plan.parts:
+            if p.single():
+                p.value = self.actual.get(p.name, p.nominal)
+                val[p.name] = p.value
+        for p in self.plan.parts:
+            if p.kind == 'sum' and any(s in self.actual for s in p.sum_of):
+                p.value = val[p.sum_of[0]] + val[p.sum_of[1]]
+
     def _check_part(self, part):
         """The part check at the check frequency, level 0.6 V, bias 0 (R6.6 item 3a): the autoranged
         |Z_nom| against the stated value; the prompt repeats on a miss, at most CHECK_TRIES times. Skipped
@@ -1973,11 +2023,11 @@ class SweepCollector(Collector):
                 return
         fi = self.plan.check_fi
         tol = CHECK_TOL_STATED if part.kind in ('anchor', 'sum') else CHECK_TOL_LOOSE
-        want = nominal_z(part, fi)
-        z = None
+        z = want = None
         again = False
         for k in range(CHECK_TRIES):
             w_enter = self._ask(part, again)
+            want = nominal_z(part, fi)          # after the prompt: the actual value given at it
             self.ctx.update(fi=fi, level=LEVEL_WORD, step='check', lock=None)
             ref = self._ref(self._point(fi, LEVEL_WORD), w_enter)
             v, rec = self._reading(ref, self.plan.t_auto, 'auto', fi, LEVEL_WORD, part)
@@ -2484,8 +2534,9 @@ class SweepCollector(Collector):
         while os.path.exists(name):          # an insertion file the state does not name (a stop between)
             name = '%s-%d.json' % (stem, k)
             k += 1
-        doc = {'index': idx, 'part': part.as_dict(), 'stage': stage, 'round': self.round, 'windows': self.wins8,
-               'autos': self.autos8, 'survey': {str(f): v for f, v in sorted(self.survey_meta.items())},
+        doc = {'index': idx, 'part': dict(part.as_dict(), actual=part.value), 'stage': stage, 'round': self.round,
+               'windows': self.wins8, 'autos': self.autos8,
+               'survey': {str(f): v for f, v in sorted(self.survey_meta.items())},
                'bottom': self.bottom_now, 'plan': {'sha256': self.plan.digest()},
                'limits': [list(k) + [v] for k, v in sorted(self.limits.items())],
                'clip_ref': [list(k) + [v] for k, v in sorted(self.clip_ref.items())],
@@ -2534,7 +2585,7 @@ class SweepCollector(Collector):
                       'parts': [p.as_dict() for p in self.plan.parts], 'plan_sha256': self.plan.digest(),
                       'ocal_crc': oi.crc, 'backups': [os.path.basename(p) for p in self.backups],
                       'base': os.path.basename(base), 'round': 1, 'seed': self.seed, 'r1_elapsed': 0.0,
-                      'insertions': []}
+                      'actual': self.actual, 'insertions': []}
         self._save_state(base)
 
     # -- resume ----------------------------------------------------------------------------------------
@@ -2620,6 +2671,8 @@ class SweepCollector(Collector):
         self.info, self.uid = info, uid
         self.state = state
         self.seed = state['seed']
+        self.actual = state.setdefault('actual', {})      # the actual values given so far (absent: none yet)
+        self._apply_actual()
         self.plan_doc = plan_doc
         if plan_doc is not None:
             self.r2locks = {int(f): _norm_locks(v) for f, v in plan_doc['locks'].items()}
@@ -3041,7 +3094,8 @@ class SweepCollector(Collector):
         return self.runfile8()
 
     def _runfile(self, wins, autos):
-        parts = {p.name: {'kind': p.kind, 'value': p.value, 'uncertainty': p.uncertainty, 'sum_of': p.sum_of}
+        parts = {p.name: {'kind': p.kind, 'value': p.value, 'nominal': p.nominal, 'uncertainty': p.uncertainty,
+                          'sum_of': p.sum_of}
                  for p in self.plan.parts if p.kind not in ('short', 'open')}
         gps = {}
         for row in [r for i in self.state['insertions'] for r in i.get('_gp_scale', [])] + _gp_rows(self.gp_scale_now):
@@ -3244,28 +3298,63 @@ def make_ask(where):
     return ask_part
 
 
-def make_ask8(where):
+def ask_value(part, ask=input, say=print):
+    """The actual value (ohm) of a resistor part at its first insertion: Enter keeps part.value (returns None);
+    not a number, or not > 0, is refused and asked again; a coverage part's value must keep its plan role
+    (coverage_role: within a factor 2 of 0.1, 1, 10 ohm, 1, 10 Mohm); a value outside half to twice the
+    command line's value (part.nominal) is asked twice (another part?). Returns the value given, or None."""
+    while True:
+        s = ask('  actual value of %s in ohm (1e6 = 1 Mohm), Enter keeps [%g]: ' % (part.name, part.value)).strip()
+        if not s:
+            return None
+        try:
+            x = float(s)
+        except ValueError:
+            say('    not a number: %r' % s)
+            continue
+        if not (math.isfinite(x) and x > 0.0):
+            say('    need a positive value')
+            continue
+        if part.kind == 'coverage' and ocal_fit.coverage_role(x) != part.role:
+            say('    %g is not a %s coverage part (within a factor 2 of its value)' % (x, part.role))
+            continue
+        if not 0.5 * part.nominal <= x <= 2.0 * part.nominal:
+            say('    %g is not near %g: another part? enter it again to confirm, or a new value' % (x, part.nominal))
+            if ask('  actual value of %s, again: ' % part.name).strip() != s:
+                continue
+        return x
+
+
+def make_ask8(where, ask=input, say=print):
     """The prompt of the calibration run (Part8): the part and where it is taken (--where); the 1 ohm and 10
-    ohm soldered or screwed, no spring clips; nothing touched during the insertion (R8c.9 item 5). For the
-    plan point's DECISION it reads GO or STOP and returns it (R10c.5 item 5)."""
+    ohm soldered or screwed, no spring clips; nothing touched during the insertion (R8c.9 item 5). At a
+    resistor part's first insertion (part.ask_value) it names the part next, asks for its actual value
+    (ask_value) and returns it (None: Enter kept the value shown); later insertions show the recorded value.
+    For the plan point's DECISION it reads GO or STOP and returns it (R10c.5 item 5)."""
     def ask_part(part, again):
         if part.kind == 'decision':
             while True:
-                ans = input('GO or STOP: ').strip().upper()
+                ans = ask('GO or STOP: ').strip().upper()
                 if ans in ('GO', 'STOP'):
                     return ans
+        got = None
         if part.kind == 'short':
             what = 'insert the short bar (insertion %d)' % part.insertion
         elif part.kind == 'open':
             what = 'remove every part: open terminals'
         else:
+            if part.ask_value:
+                say('next part: %s%s' % (part.label(), ' (%s)' % where[part.name] if part.name in where else ''))
+                got = ask_value(part, ask=ask, say=say)
             what = '%s %s in the terminals' % ('re-insert' if again else 'insert', part.label())
+            if got is not None:
+                what += ', actual value %g ohm' % got
             if part.name in where:
                 what += ' (%s)' % where[part.name]
             if part.role in ('1R', '10R', '0R1'):
                 what += '; soldered or screwed with short leads, no spring clips'
-        input('%s; do not touch the leads or the part until the next prompt; then press Enter: ' % what)
-        return None
+        ask('%s; do not touch the leads or the part until the next prompt; then press Enter: ' % what)
+        return got
     return ask_part
 
 
@@ -3368,41 +3457,6 @@ def parse_args(argv):
     return a, res
 
 
-def ask_values(res, coverage, ask=input, say=print):
-    """A new run asks for every resistor's actual value, part by part, before the plan is sealed (its
-    SHA-256 is checked at every resume, so the values cannot change later). The command line's value is the
-    default: Enter keeps it. Anchors are the references the gains are fitted to (their certificate values);
-    coverage parts only select ranges and check the insertion. Returns (res, coverage) with the values given."""
-    say('Actual resistor values (ohm; 1e6 = 1 Mohm). Enter keeps the value in brackets.')
-    out = []
-    for kind, items in (('reference', res), ('coverage', coverage)):
-        got = []
-        for name, v in items:
-            while True:
-                s = ask('  %s resistor %s [%g]: ' % (kind, name, v)).strip()
-                if not s:
-                    got.append((name, v))
-                    break
-                try:
-                    x = float(s)
-                except ValueError:
-                    say('    not a number: %r' % s)
-                    continue
-                if not (math.isfinite(x) and x > 0.0):
-                    say('    need a positive value')
-                    continue
-                if not 0.5 * v <= x <= 2.0 * v:
-                    say('    %g is not near %g: another part? enter it again to confirm, or a new value' % (x, v))
-                    if ask('  %s resistor %s, again: ' % (kind, name)).strip() != s:
-                        continue
-                got.append((name, x))
-                break
-        out.append(got)
-    for name, v in out[0] + out[1]:
-        say('  %s = %g ohm' % (name, v))
-    return out[0], out[1]
-
-
 def parts8(a, res):
     """The Part8 list of the command line."""
     val = dict(res + a.coverage_parts)
@@ -3424,8 +3478,6 @@ def main8(a, res):
         with open(a.resume) as fh:
             state = json.load(fh)
         outdir = os.path.dirname(os.path.abspath(a.resume))
-    elif sys.stdin.isatty():                 # a new run at a terminal: the actual values, part by part
-        res, a.coverage_parts = ask_values(res, a.coverage_parts)
     try:
         plan = Plan8(parts8(a, res))
     except ValueError as e:
