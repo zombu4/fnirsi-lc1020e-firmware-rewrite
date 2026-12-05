@@ -3368,6 +3368,41 @@ def parse_args(argv):
     return a, res
 
 
+def ask_values(res, coverage, ask=input, say=print):
+    """A new run asks for every resistor's actual value, part by part, before the plan is sealed (its
+    SHA-256 is checked at every resume, so the values cannot change later). The command line's value is the
+    default: Enter keeps it. Anchors are the references the gains are fitted to (their certificate values);
+    coverage parts only select ranges and check the insertion. Returns (res, coverage) with the values given."""
+    say('Actual resistor values (ohm; 1e6 = 1 Mohm). Enter keeps the value in brackets.')
+    out = []
+    for kind, items in (('reference', res), ('coverage', coverage)):
+        got = []
+        for name, v in items:
+            while True:
+                s = ask('  %s resistor %s [%g]: ' % (kind, name, v)).strip()
+                if not s:
+                    got.append((name, v))
+                    break
+                try:
+                    x = float(s)
+                except ValueError:
+                    say('    not a number: %r' % s)
+                    continue
+                if not (math.isfinite(x) and x > 0.0):
+                    say('    need a positive value')
+                    continue
+                if not 0.5 * v <= x <= 2.0 * v:
+                    say('    %g is not near %g: another part? enter it again to confirm, or a new value' % (x, v))
+                    if ask('  %s resistor %s, again: ' % (kind, name)).strip() != s:
+                        continue
+                got.append((name, x))
+                break
+        out.append(got)
+    for name, v in out[0] + out[1]:
+        say('  %s = %g ohm' % (name, v))
+    return out[0], out[1]
+
+
 def parts8(a, res):
     """The Part8 list of the command line."""
     val = dict(res + a.coverage_parts)
@@ -3389,6 +3424,8 @@ def main8(a, res):
         with open(a.resume) as fh:
             state = json.load(fh)
         outdir = os.path.dirname(os.path.abspath(a.resume))
+    elif sys.stdin.isatty():                 # a new run at a terminal: the actual values, part by part
+        res, a.coverage_parts = ask_values(res, a.coverage_parts)
     try:
         plan = Plan8(parts8(a, res))
     except ValueError as e:
