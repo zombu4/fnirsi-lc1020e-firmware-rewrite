@@ -1603,7 +1603,7 @@ def h_off_resume():
     """h-off-resume: a run stopped (Ctrl-C) at the fourth prompt and resumed gives the same windows and records
     as an uninterrupted run on the same model (apart from times and window numbers); a changed UID, firmware,
     plan, active record CRC or insertion file is refused with nothing sent but INFO and OCAL_INFO. Every
-    resistor's actual value is asked once, at its first insertion (r10 given as 10.5 ohm, the others kept):
+    coverage resistor's actual value is asked once, at its first insertion (r10 given as 10.5 ohm, the others kept):
     run A asks each single once; run B before the stop and after the resume asks disjoint sets covering them
     (the resume restores r10's value from the state); the RUNFILE and parse_run8 carry 10.5, nominal 10."""
     names = None
@@ -1616,7 +1616,7 @@ def h_off_resume():
                 return 10.5 if part.name == 'r10' else None
             return r
         return p
-    singles = sorted(n for n, k, _ in PARTS8 if k in ('anchor', 'coverage'))
+    singles = sorted(n for n, k, _ in PARTS8 if k == 'coverage')   # the anchors' certificate values are not asked
     clock = FakeClock()
     mA = ModelMeter(clock, seed=7)
     dA = tempfile.mkdtemp(prefix='ocal_run_h8_')

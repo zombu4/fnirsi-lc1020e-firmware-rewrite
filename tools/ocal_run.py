@@ -1968,12 +1968,14 @@ class SweepCollector(Collector):
 
     # -- one insertion -----------------------------------------------------------------------------------
     def _ask(self, part, again=False):
-        """Collector._ask. At a resistor part's first insertion of the run (anchor or coverage, no insertion of
-        it in the state yet) part.ask_value is True and the prompt returns its actual value in ohm, or None to
+        """Collector._ask. At a coverage part's first insertion of the run (no insertion of it in the state yet;
+        the anchors are the ZLM20 references, their certificate values come from the command line and are not
+        asked: owner 2026-12-04, "it already knows some of the values from the calibration cert") part.ask_value
+        is True and the prompt returns its actual value in ohm, or None to
         keep part.value (the command line's, or the value given at an insertion of it that did not complete);
         _set_actual records it. Later insertions (round 2, the end 1K) do not ask."""
         done = self.state['insertions'] if self.state else []
-        part.ask_value = part.single() and not any(i.get('part') == part.name for i in done)
+        part.ask_value = part.kind == 'coverage' and not any(i.get('part') == part.name for i in done)
         if self.locked:
             self._release()
         self.ctx = {'part': part.name, 'insertion': part.insertion}
