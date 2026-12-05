@@ -71,7 +71,7 @@ on revision 8 with 8a / 8b / 8c); the run above needs --visits:
   Round 1, the survey (R10c.3), order R10c.2: the 1K, 1 ohm, 10 ohm (0.1 ohm), the other anchors, 1 Mohm,
   10 Mohm, the sums, the capacitor, short, open, short. Per single part: the part check (|Z| against the
   value: 2 % anchors and sums, 20 % coverage parts and the capacitor [J]), the autoranged record at every fi
-  (18a.5 confirmation), H1 (100R, 10R, 1R: 60 windows at 1.1 V, R8c.9 item 4), then sweep 1 at every fi
+  (18a.5 confirmation), H1 (the 100R only, owner 2026-12-04: 60 windows at 1.1 V, R8c.9 item 4), then sweep 1 at every fi
   (every in-band point of plan_pair once, its repeat subset of min(n, 24) with two windows, the bottom steps
   at A 625 for V7, I7, I3) and sweep 2 at every fi (the repeat subset once more, 15 - n third reads with two
   windows, the top steps and the I0 bisection); after it the noise fit (ocal_fit.noise_laws) and a
@@ -1003,7 +1003,7 @@ STEADY_N = 4                            # N_STEADY + 1 consecutive kept windows 
 STEADY_TOL = 30e-6                      # mean of the last 3 within 30 ppm / 30 urad of the 3 before (R6.6 item 5)
 BIAS_LIMIT_DEFAULT = 4                  # BIAS section default (PROTOCOL 16.1)
 H1_WINDOWS, H1_LIMIT = 60, 30e-6        # H1 heating dwell (R8c.9 item 4)
-H1_ROLES = ('100R', '10R', '1R')
+H1_ROLES = ('100R',)                    # the certified 100R only; 1R / 10R are not precision parts (owner 2026-12-04)
 H1_TAUS = tuple(10 ** (k / 10.0) for k in range(0, 29))   # [J, ocal_run] exponential time constants 1 .. 631 s
 WARM_S, WARM_MAX_S, WARM_PERIOD = 1800.0, 5400.0, 60.0    # R8c.7 item 4
 WARM_N, WARM_TOL = 5, 30e-6
@@ -2241,8 +2241,8 @@ class SweepCollector(Collector):
             self._expect8(fi, LEVEL_WORD, 0)
 
     def _single_r1(self, part):
-        """A single part in round 1 (R10c.3): the part check, the autoranged record at every fi, H1 (100R, 10R,
-        1R), the survey with its top steps and bisection."""
+        """A single part in round 1 (R10c.3): the part check, the autoranged record at every fi, H1 (the 100R
+        only, owner 2026-12-04), the survey with its top steps and bisection."""
         self._check_part(part)
         autos = {}
         for fi in self.plan.fis:

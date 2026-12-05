@@ -1743,41 +1743,46 @@ def h_off_link():
 
 @case
 def h_off_dwell():
-    """h-off-dwell: H1 on the 1 ohm part: a rise of 200 ppm with a 20 s time constant after the drive goes to
-    1.1 V stops the run before its sweeps and names the part; a stable 1 ohm passes (no significant trend,
-    [R3 fix]) and its sweeps follow. [R3 fix] 200 ppm, not 100: the H1 window SD of r1 (V6 at 1078 counts)
-    is 114.6 ppm x kappa 0.3; 100 ppm gave a median t of 5.80 and stopped 485 of 500 simulated dwells
-    (scratchpad r3fix/d7.py), 200 ppm doubles t to about 11.6 against a family threshold near 3.5."""
+    """h-off-dwell: H1 runs on the certified 100R only (owner 2026-12-04: the 1R / 10R are not precision
+    parts). A rise of 200 ppm with a 20 s time constant after the drive goes to 1.1 V, on both the 1 ohm and
+    the 100 ohm part: the 1 ohm passes without a dwell, the run stops before the 100R's sweeps and names it;
+    a stable 100R passes (no significant trend, [R3 fix]) and its sweeps follow. [R3 fix] 200 ppm, not 100:
+    the H1 window SD of r1 (V6 at 1078 counts) is 114.6 ppm x kappa 0.3; 100 ppm gave a median t of 5.80
+    and stopped 485 of 500 simulated dwells (scratchpad r3fix/d7.py), 200 ppm doubles t to about 11.6."""
     def heat(name, fi, bias, t, mm):
-        if name == 'r1' and mm.lock is not None and mm.damp >= 1.0:
-            return complex(1.0 * (1.0 + 200e-6 * (1.0 - math.exp(-(t - mm.t_damp) / 20.0))), 0.0)
+        if name in ('r1', 'r100') and mm.lock is not None and mm.damp >= 1.0:
+            return complex(mm.values[name] * (1.0 + 200e-6 * (1.0 - math.exp(-(t - mm.t_damp) / 20.0))), 0.0)
         return complex(mm.values[name], 0.0)
     clock = FakeClock()
     m = ModelMeter(clock, z_fn=heat, kappa=0.3)
     d = tempfile.mkdtemp(prefix='ocal_run_h8_')
     try:
         _run8(m, clock, plan8(), d)
-        raise AssertionError('the heating part passed H1')
+        raise AssertionError('the heating 100R passed H1')
     except R.Stopped as e:
-        check('H1' in str(e) and 'r1' in str(e), str(e))
+        check('H1' in str(e) and 'r100 ' in str(e), str(e))
     st = _state_of(d)
-    check([i['part'] for i in st['insertions']] == ['r1k'], 'insertions %r' % st['insertions'])
+    check([i['part'] for i in st['insertions']] == ['r1k', 'r1', 'r10'], 'insertions %r' % st['insertions'])
     clock = FakeClock()
     m = ModelMeter(clock, kappa=0.3)
     d = tempfile.mkdtemp(prefix='ocal_run_h8_')
-    col = collector8(m, clock, plan8(), prompt=stop_at(m, 'r10'))
+    col = collector8(m, clock, plan8(), prompt=stop_at(m, 'r10k'))
     col.check(d)
     col.backup(d, 'test')
     try:
         col.run8(d, 'test')
-        raise AssertionError('the run did not stop at r10')
+        raise AssertionError('the run did not stop at r10k')
     except R.Aborted as e:
         check(str(e) == 'interrupted', str(e))
     st = _state_of(d)
-    with open(os.path.join(d, st['insertions'][1]['file'])) as fh:
-        doc = json.load(fh)
+    docs = {}
+    for i in st['insertions']:
+        with open(os.path.join(d, i['file'])) as fh:
+            docs[i['part']] = json.load(fh)
+    check(not docs['r1']['h1'] and not docs['r10']['h1'], 'H1 on a coverage part')
+    doc = docs['r100']
     check(doc['h1'] and not doc['h1'][0]['significant'] and doc['h1'][0]['windows'] == 60
-          and any(w['kind'] == 'ladder' for w in doc['windows']), 'stable 1 ohm: %r' % doc['h1'])
+          and any(w['kind'] == 'ladder' for w in doc['windows']), 'stable 100R: %r' % doc['h1'])
     return True
 
 
