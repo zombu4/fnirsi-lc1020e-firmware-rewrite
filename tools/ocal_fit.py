@@ -507,6 +507,8 @@ class FreqFit(object):
         self.violations = []
         self.rank = {}
         self.nwin = 0
+        self.partial = False
+        self.vendor_cells = []      # partial fit (revision 11): autoranged cells left on the vendor path
 
 
 def _anchor_ok(r, lim):
@@ -682,9 +684,12 @@ def _steps(f):
             'little': bool(mags) and mm < 1e-3 and mp < 0.05}
 
 
-def fit_frequency(fi, resistors, wins):
-    """Fit one frequency from its windows; see the module docstring."""
+def fit_frequency(fi, resistors, wins, partial=False):
+    """Fit one frequency from its windows; see the module docstring. partial (OWN_CAL_DESIGN R11.2, the quick
+    calibration): an autoranged cell without its four bits does not block the frequency; it is listed in
+    vendor_cells (the firmware gives it the vendor path) and the frequency is written when one cell has all four."""
     ff = FreqFit(fi)
+    ff.partial = bool(partial)
     res = [w for w in wins if w.target not in ('short', 'open')]
     shorts = [w for w in wins if w.target == 'short']
     opens = [w for w in wins if w.target == 'open']
@@ -751,9 +756,14 @@ def fit_frequency(fi, resistors, wins):
         ff.reasons.append('no autoranged cell in the run')
     for (c8, c6, c5) in autos:
         miss = out.missing(c8, c6, c5)
-        if miss:
+        if miss and partial:
+            ff.vendor_cells.append({'cell': [c8, c6, c5], 'missing': miss,
+                                    'parts': sorted({w.target for w in res if w.auto and (w.c8, w.c6, w.c5) == (c8, c6, c5)})})
+        elif miss:
             ff.bad_cells.append({'cell': [c8, c6, c5], 'missing': miss})
             ff.reasons.append('autoranged cell c8=%d c6=%d c5=%d lacks %s' % (c8, c6, c5, ', '.join(miss)))
+    if partial and autos and len(ff.vendor_cells) == len(autos):
+        ff.reasons.append('no autoranged cell has all four bits')
     ff.ok = not ff.reasons
     ff.out = out if ff.ok else Factors()
     return ff
@@ -767,13 +777,15 @@ class RunFit(object):
 
 
 def fit_run(run):
-    """Fit every frequency of a run dict (see the module docstring)."""
+    """Fit every frequency of a run dict (see the module docstring); a run whose plan has neighbours false
+    (the quick calibration, OWN_CAL_DESIGN revision 11) is fitted in partial mode."""
     resistors, wins = parse_run(run)
+    partial = run.get('collector', {}).get('plan', {}).get('neighbours', True) is False
     rf = RunFit()
     for fi in range(6):
         w = [x for x in wins if x.fi == fi]
         if w:
-            rf.fits[fi] = fit_frequency(fi, resistors, w)
+            rf.fits[fi] = fit_frequency(fi, resistors, w, partial)
     return rf
 
 
@@ -801,6 +813,7 @@ def report_dict(rf):
             'anchors': {c: [{'target': a['target'], 'sigma': a['sigma'], 'dropped': a['dropped'],
                              'resid_sigma': _jf(a['resid'])} for a in ff.anchors[c]] for c in ff.anchors},
             'terminal': ff.terminal, 'steps': ff.steps, 'bad_cells': ff.bad_cells, 'bound_violations': ff.violations,
+            'partial': ff.partial, 'vendor_cells': ff.vendor_cells,
         }
     return out
 
@@ -812,6 +825,9 @@ def report_text(rf):
         lines.append('fi %d (%g Hz): %s, %d resistor windows' % (fi, FREQ_HZ[fi], 'GAIN written' if ff.ok else 'masks 0', ff.nwin))
         for r in ff.reasons:
             lines.append('  blocked: ' + r)
+        for v in ff.vendor_cells:
+            lines.append('  vendor path: cell c8=%d c6=%d c5=%d (%s) lacks %s'
+                         % (tuple(v['cell']) + (', '.join(v['parts']), ', '.join(v['missing']))))
         for c in ff.rank:
             lines.append('  %s system rank %d of %d unknowns; residual ratio %.3g; levels %s; anchors dropped %s'
                          % (c, ff.rank[c][0], ff.rank[c][1], ff.resid[c]['all'],

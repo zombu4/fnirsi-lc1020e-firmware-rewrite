@@ -53,7 +53,11 @@ the log are passed in, so tests/test_ocal_run.py runs it on the emulator. Python
 plus tools/lc1020e.py (pyserial only for a real meter) and tools/ocal_fit.py (numpy, OWN_CAL_DESIGN D54).
 
 Since revision 8 the command line runs the calibration run of OWN_CAL_DESIGN revision 10c (SweepCollector,
-on revision 8 with 8a / 8b / 8c); the run above needs --visits:
+on revision 8 with 8a / 8b / 8c); the run above needs --visits. The quick calibration of OWN_CAL_DESIGN revision 11
+(at most 30 minutes, owner 2026-12-05) is that run with --quick: one level (--level LI, default 2), the autoranged
+cell of each resistor only (no neighbour cells, no bridges), then short, open, short; the fit writes every cell it
+identifies and leaves the others on the vendor path:
+    python3 -I tools/ocal_run.py OUTDIR --quick [--level LI] --resistor NAME=OHMS ... [--where NAME=TEXT ...]
     python3 -I tools/ocal_run.py OUTDIR --resistor NAME=OHMS ... --coverage NAME=OHMS ... [--sum NAME=A+B ...]
                                  [--capacitor NAME=FARAD] [--where NAME=TEXT ...] [--port PORT] [--note TEXT]
                                  [--resume STATE [--fi LIST] [--remeasure REPORT.json]]
@@ -283,8 +287,11 @@ def fit_report(run):
             lines.append('fi %d (%d Hz): no windows, masks 0' % (fi, FREQ_HZ[fi]))
             continue
         out[fi] = {'ok': ff.ok, 'reasons': list(ff.reasons), 'bad_cells': [dict(c) for c in ff.bad_cells]}
+        out[fi]['vendor_cells'] = [dict(c) for c in ff.vendor_cells]
         if ff.ok:
             lines.append('fi %d (%d Hz): GAIN would be written (%d resistor windows)' % (fi, FREQ_HZ[fi], ff.nwin))
+            lines += ['    vendor path: cell c8=%d c6=%d c5=%d (%s)' % (tuple(c['cell']) + (', '.join(c['parts']),))
+                      for c in ff.vendor_cells]
         else:
             lines.append('fi %d (%d Hz): masks 0, blocked by:' % (fi, FREQ_HZ[fi]))
             lines += ['    ' + r for r in ff.reasons]
@@ -320,8 +327,9 @@ class Plan(object):
     def __init__(self, parts, fis=(0, 1, 2, 3, 4, 5), levels=(0, 1, 2), speed=0, uncertainty=0.001,
                  bridges=True, n_terminal=8, keep_min=300.0, margin=1.4, poll=0.1, every_measure=5,
                  t_auto=10.0, t_cell=3.0, t_term=3.0, max_term=16, keepalive=5.0, set_tries=3,
-                 set_wait=0.5, check_tol=0.2):
+                 set_wait=0.5, check_tol=0.2, neighbours=True):
         self.parts, self.fis, self.levels, self.speed = list(parts), tuple(fis), tuple(levels), speed
+        self.neighbours = bool(neighbours)      # False: the autoranged cell only (revision 11, --quick)
         self.uncertainty, self.bridges, self.n_terminal = uncertainty, bridges, n_terminal
         self.keep_min, self.margin, self.poll, self.every_measure = keep_min, margin, poll, every_measure
         self.t_auto, self.t_cell, self.t_term, self.max_term = t_auto, t_cell, t_term, max_term
@@ -738,7 +746,7 @@ class Collector(object):
                 else:
                     self.autos[(part.name, fi, li)] = rec
                     self._keep(rec, fi, li, part, auto=True)
-                    for n in neighbours(cell_of(rec)):
+                    for n in (neighbours(cell_of(rec)) if self.plan.neighbours else ()):
                         self._try_cell(n, rec, fi, li, part, 'neighbour', pt)
                     self._release()
                 self._expect_state(fi, li)
@@ -3427,6 +3435,9 @@ def parse_args(argv):
     ap.add_argument('--port')
     ap.add_argument('--where', action='append', default=[], metavar='NAME=TEXT')
     ap.add_argument('--visits', action='store_true', help='the revision-5 run (no sweeps, GAIN only)')
+    ap.add_argument('--quick', action='store_true', help='the quick calibration (revision 11): --visits at one level, '
+                    'autoranged cells only, no bridges')
+    ap.add_argument('--level', type=int, choices=(0, 1, 2), help='with --quick: the level index (default 2)')
     ap.add_argument('--coverage', action='append', default=[], metavar='NAME=OHMS',
                     help='1 ohm, 10 ohm, 1 Mohm, 10 Mohm (and 0.1 ohm), not anchors')
     ap.add_argument('--sum', action='append', default=[], metavar='NAME=A+B', help='a series sum, held out')
@@ -3453,6 +3464,11 @@ def parse_args(argv):
     allnames = names + [n for n, _ in a.coverage_parts + a.sum_parts + a.cap_parts]
     if not res or len(set(allnames)) != len(allnames) or any(n in ('short', 'open') for n in allnames):
         ap.error('--resistor at least once; every NAME unique, not short / open')
+    if a.level is not None and not a.quick:
+        ap.error('--level needs --quick')
+    if a.quick:
+        a.visits = True
+        a.level = 2 if a.level is None else a.level
     if a.visits and (a.coverage_parts or a.sum_parts or a.cap_parts or a.resume or a.remeasure or a.fi):
         ap.error('--visits takes --resistor parts only')
     if a.remeasure and not a.resume:
@@ -3591,7 +3607,10 @@ def main(argv=None):
         return main8(a, res)
     stamp = time.strftime('%Y%m%d-%H%M%S')
     note = a.note if a.note is not None else 'ocal_run ' + stamp
-    plan = Plan(default_parts(res), uncertainty=a.uncertainty)
+    if a.quick:
+        plan = Plan(default_parts(res), uncertainty=a.uncertainty, levels=(a.level,), bridges=False, neighbours=False)
+    else:
+        plan = Plan(default_parts(res), uncertainty=a.uncertainty)
     log = JsonLog()
     try:
         meter = lc1020e.Meter(port=a.port)

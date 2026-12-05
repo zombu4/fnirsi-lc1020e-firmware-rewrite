@@ -1082,6 +1082,72 @@ def identifiability(fi):
 
 
 @case
+def u06_quick_10_khz():
+    """The quick calibration (OWN_CAL_DESIGN revision 11) at fi 3 (10 kHz), level 2: one autoranged window per
+    reference, no neighbour or bridge cell; the partial fit writes the cells of the anchored references (99.986,
+    1000, 9997.9 ohm) with all four bits, matching the model's truth, and lists every other autoranged cell (the
+    99988 ohm, no anchor above 10 kohm at 10 kHz) as a vendor-path cell instead of blocking the frequency."""
+    a, _ = R.parse_args(['d', '--quick', '--resistor', 'r1k=1000'])
+    check(a.visits and a.quick and a.level == 2, 'quick args %r' % vars(a))
+    a, _ = R.parse_args(['d', '--quick', '--level', '0', '--resistor', 'r1k=1000'])
+    check(a.level == 0, 'level %r' % a.level)
+    for bad in (['d', '--level', '1', '--resistor', 'r1k=1000'], ['d', '--quick', '--resistor', 'r1k=1000', '--coverage',
+                                                                   'r1=1']):
+        try:
+            R.parse_args(bad)
+            raise AssertionError('accepted %r' % bad)
+        except SystemExit:
+            pass
+    fi = 3
+    O, T, M, U = emu()
+    EmuMeter, EmuClock, NoisyErr = emu_classes()
+    src = {n: NoisyErr(lambda f, v=v: complex(v, 0.0)) for n, v in OWNER}
+    rig = make_rig(src['r100'])
+    plan = R.Plan([R.Part(n, 'resistor', v) for n, v in OWNER], fis=(fi,), levels=(2,), speed=2, bridges=False,
+                  neighbours=False)
+    col, meter, log, swaps = build(rig, plan, src)
+    col.check(tempfile.mkdtemp(prefix='ocal_run_u06_'))
+    run = col.run()
+    check(not col.restore_failures and not run['collector']['dropped_fi'], 'restore %r, dropped %r'
+          % (col.restore_failures, run['collector']['dropped_fi']))
+    check(run['collector']['plan']['neighbours'] is False, 'plan %r' % run['collector']['plan'])
+    wins = run['windows']
+    check(len(wins) == len(OWNER) and all(w['autoranged'] and not w.get('bridge') and w['level'] == 2 for w in wins),
+          'windows %r' % [(w['target'], w['autoranged'], w.get('bridge'), w['level']) for w in wins])
+    pts = run['collector']['points']
+    check(len(pts) == len(OWNER) and all(p['pass'] == 'normal' and not p['tried'] and not p['skipped'] for p in pts),
+          'points %r' % pts)
+    rf = ocal_fit.fit_run(run)
+    ff = rf.fits[fi]
+    check(ff.partial and not ff.bad_cells, 'partial %r, bad cells %r' % (ff.partial, ff.bad_cells))
+    o = ff.out
+    full = lambda c8, c6, c5: ((o.zmag >> (8 * c8 + c6)) & 1 and (o.zpha >> (8 * c8 + c6)) & 1 and (o.nmag >> c5) & 1
+                               and (o.npha >> c5) & 1)
+    cell = {w['target']: (w['c8'], w['c6'], w['c5']) for w in wins}
+    anchored = [n for n, v in OWNER if 95.0 <= v <= 1e4]
+    check(all(full(*cell[n]) for n in anchored), 'anchored cells %r, written %08X %08X %02X %02X'
+          % ([cell[n] for n in anchored], o.zmag, o.zpha, o.nmag, o.npha))
+    vend = sorted(c for c in set(cell.values()) if not full(*c))
+    check(sorted(tuple(v['cell']) for v in ff.vendor_cells) == vend, 'vendor cells %r, expected %r'
+          % (ff.vendor_cells, vend))
+    check(cell['r100k'] in vend or cell['r100k'] in [cell[n] for n in anchored], 'r100k cell %r' % (cell['r100k'],))
+    check(ff.ok and not ff.reasons, 'ok %r, reasons %r' % (ff.ok, ff.reasons))
+    sd = max(math.sqrt(w['sigma2_v'] / w['a_v'] ** 2 + w['sigma2_i'] / w['a_i'] ** 2) for w in wins)
+    worst = 0.0
+    for n in anchored:
+        c8, c6, c5 = cell[n]
+        q = o.zeta[8 * c8 + c6] * o.nu[c5] * O.A5[c5] * O.B86[(c8, c6)]
+        worst = max(worst, abs(math.log(abs(q))), abs(cmath.phase(q)))
+    check(worst <= 10 * sd, 'worst product error %.3g, tolerance %.3g' % (worst, 10 * sd))
+    lines, out = R.fit_report(run)
+    check(len([l for l in lines if 'vendor path' in l]) == len(vend), 'report %r' % lines)
+    NOTES.append('u06: cells %r, vendor %r, worst %.2g / tol %.2g; %s'
+                 % (cell, vend, worst, 10 * sd, ' | '.join(l.strip() for l in lines if l.startswith('fi %d' % fi)
+                                                           or l.startswith('    '))))
+    return True
+
+
+@case
 def u05a_owner_set_1_khz():
     """Identifiability at fi 2 (1 kHz): every reference anchors magnitude and phase (95 ohm .. 100 kohm)."""
     return identifiability(2)
