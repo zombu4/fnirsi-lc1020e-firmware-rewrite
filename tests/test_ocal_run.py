@@ -1084,7 +1084,7 @@ def identifiability(fi):
 @case
 def u06_quick_10_khz():
     """The quick calibration (OWN_CAL_DESIGN revision 11) at fi 3 (10 kHz), level 2: one autoranged window per
-    reference, no neighbour or bridge cell; the partial fit writes the cells of the anchored references (99.986,
+    reference and only its c5 -1 / +1 neighbours, no bridge; the partial fit writes the cells of the anchored references (99.986,
     1000, 9997.9 ohm) with all four bits, matching the model's truth, and lists every other autoranged cell (the
     99988 ohm, no anchor above 10 kohm at 10 kHz) as a vendor-path cell instead of blocking the frequency."""
     a, _ = R.parse_args(['d', '--quick', '--resistor', 'r1k=1000'])
@@ -1104,19 +1104,29 @@ def u06_quick_10_khz():
     src = {n: NoisyErr(lambda f, v=v: complex(v, 0.0)) for n, v in OWNER}
     rig = make_rig(src['r100'])
     plan = R.Plan([R.Part(n, 'resistor', v) for n, v in OWNER], fis=(fi,), levels=(2,), speed=2, bridges=False,
-                  neighbours=False)
+                  neighbours='c5')
     col, meter, log, swaps = build(rig, plan, src)
     col.check(tempfile.mkdtemp(prefix='ocal_run_u06_'))
     run = col.run()
     check(not col.restore_failures and not run['collector']['dropped_fi'], 'restore %r, dropped %r'
           % (col.restore_failures, run['collector']['dropped_fi']))
-    check(run['collector']['plan']['neighbours'] is False, 'plan %r' % run['collector']['plan'])
-    wins = run['windows']
-    check(len(wins) == len(OWNER) and all(w['autoranged'] and not w.get('bridge') and w['level'] == 2 for w in wins),
-          'windows %r' % [(w['target'], w['autoranged'], w.get('bridge'), w['level']) for w in wins])
+    check(run['collector']['plan']['neighbours'] == 'c5', 'plan %r' % run['collector']['plan'])
+    allw = run['windows']
+    wins = [w for w in allw if w['autoranged']]
+    check(len(wins) == len(OWNER) and all(not w.get('bridge') and w['level'] == 2 for w in allw),
+          'windows %r' % [(w['target'], w['autoranged'], w.get('bridge'), w['level']) for w in allw])
     pts = run['collector']['points']
-    check(len(pts) == len(OWNER) and all(p['pass'] == 'normal' and not p['tried'] and not p['skipped'] for p in pts),
-          'points %r' % pts)
+    check(len(pts) == len(OWNER) and all(p['pass'] == 'normal' for p in pts), 'points %r' % pts)
+    for p in pts:
+        c8, c6, c5 = p['cell']
+        tried = [tuple(c) for c, _ in p['tried']] + [tuple(c) for c in p['skipped']]
+        check(sorted(tried) == sorted((c8, c6, c5 + d) for d in (-1, 1) if 0 <= c5 + d <= 7),
+              '%s neighbours %r of cell %r' % (p['part'], tried, p['cell']))
+    nonauto = [w for w in allw if not w['autoranged']]
+    acell = {p['part']: tuple(p['cell']) for p in pts}
+    check(all((w['c8'], w['c6']) == acell[w['target']][:2] and abs(w['c5'] - acell[w['target']][2]) == 1
+              for w in nonauto), 'neighbour windows %r' % [(w['target'], w['c8'], w['c6'], w['c5']) for w in nonauto])
+    verdicts = [(p['part'], p['tried'], p['skipped']) for p in pts]
     rf = ocal_fit.fit_run(run)
     ff = rf.fits[fi]
     check(ff.partial and not ff.bad_cells, 'partial %r, bad cells %r' % (ff.partial, ff.bad_cells))
@@ -1139,10 +1149,14 @@ def u06_quick_10_khz():
         q = o.zeta[8 * c8 + c6] * o.nu[c5] * O.A5[c5] * O.B86[(c8, c6)]
         worst = max(worst, abs(math.log(abs(q))), abs(cmath.phase(q)))
     check(worst <= 10 * sd, 'worst product error %.3g, tolerance %.3g' % (worst, 10 * sd))
+    check(sorted(a['target'] for a in ff.after) == sorted(anchored)
+          and all(abs(a['mag_ppm']) <= 10 * sd * 1e6 and abs(a['pha_urad']) <= 10 * sd * 1e6 for a in ff.after),
+          'after %r' % ff.after)
     lines, out = R.fit_report(run)
     check(len([l for l in lines if 'vendor path' in l]) == len(vend), 'report %r' % lines)
-    NOTES.append('u06: cells %r, vendor %r, worst %.2g / tol %.2g; %s'
-                 % (cell, vend, worst, 10 * sd, ' | '.join(l.strip() for l in lines if l.startswith('fi %d' % fi)
+    NOTES.append('u06: cells %r, vendor %r, neighbours %r, worst %.2g / tol %.2g, after %r; %s'
+                 % (cell, vend, verdicts, worst, 10 * sd,
+                    [(a['target'], round(a['mag_ppm']), round(a['pha_urad'])) for a in ff.after], ' | '.join(l.strip() for l in lines if l.startswith('fi %d' % fi)
                                                            or l.startswith('    '))))
     return True
 

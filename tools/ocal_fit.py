@@ -509,6 +509,8 @@ class FreqFit(object):
         self.nwin = 0
         self.partial = False
         self.vendor_cells = []      # partial fit (revision 11): autoranged cells left on the vendor path
+        self.notes = []             # partial fit: the residual ratios above RESID_K (reported, not blocking)
+        self.after = []             # partial fit: per autoranged window, ln |F Znom| / arg against its anchor
 
 
 def _anchor_ok(r, lim):
@@ -744,13 +746,15 @@ def fit_frequency(fi, resistors, wins, partial=False):
             out.npha |= r.npha & (1 << c)
         else:
             ff.violations.append({'kind': 'nu', 'index': c, 're': z.real, 'im': z.imag})
-    # all-or-nothing: residuals, then the autoranged cells
+    # all-or-nothing: residuals, then the autoranged cells (partial: the residuals are notes, R11.2 item 3)
     for comp in COMPS:
+        txt = []
         if ff.resid[comp]['all'] > RESID_K:
-            ff.reasons.append('%s residual ratio %.3g > %g over the frequency' % (comp, ff.resid[comp]['all'], RESID_K))
+            txt.append('%s residual ratio %.3g > %g over the frequency' % (comp, ff.resid[comp]['all'], RESID_K))
         for lv, v in ff.resid[comp]['levels'].items():
             if v > RESID_K:
-                ff.reasons.append('%s residual ratio %.3g > %g at level %d' % (comp, v, RESID_K, lv))
+                txt.append('%s residual ratio %.3g > %g at level %d' % (comp, v, RESID_K, lv))
+        (ff.notes if partial else ff.reasons).extend(txt)
     autos = sorted({(w.c8, w.c6, w.c5) for w in res if w.auto})
     if not autos:
         ff.reasons.append('no autoranged cell in the run')
@@ -764,6 +768,17 @@ def fit_frequency(fi, resistors, wins, partial=False):
             ff.reasons.append('autoranged cell c8=%d c6=%d c5=%d lacks %s' % (c8, c6, c5, ', '.join(miss)))
     if partial and autos and len(ff.vendor_cells) == len(autos):
         ff.reasons.append('no autoranged cell has all four bits')
+    if partial:
+        av = {a['target']: a['value'] for a in anc['mag']}
+        ap = {a['target']: a['value'] for a in anc['pha']}
+        for w in res:
+            f = out.product(w.c8, w.c6, w.c5) if w.auto else None
+            if f is None or w.target not in av or w.target not in ap:
+                continue
+            z = f * w.z
+            ff.after.append({'target': w.target, 'cell': [w.c8, w.c6, w.c5],
+                             'mag_ppm': (math.log(abs(z)) - av[w.target]) * 1e6,
+                             'pha_urad': (math.atan2(z.imag, z.real) - ap[w.target]) * 1e6})
     ff.ok = not ff.reasons
     ff.out = out if ff.ok else Factors()
     return ff
@@ -777,10 +792,10 @@ class RunFit(object):
 
 
 def fit_run(run):
-    """Fit every frequency of a run dict (see the module docstring); a run whose plan has neighbours false
-    (the quick calibration, OWN_CAL_DESIGN revision 11) is fitted in partial mode."""
+    """Fit every frequency of a run dict (see the module docstring); a run whose plan has neighbours other than
+    true (the quick calibration, OWN_CAL_DESIGN revision 11: 'c5' or false) is fitted in partial mode."""
     resistors, wins = parse_run(run)
-    partial = run.get('collector', {}).get('plan', {}).get('neighbours', True) is False
+    partial = run.get('collector', {}).get('plan', {}).get('neighbours', True) is not True
     rf = RunFit()
     for fi in range(6):
         w = [x for x in wins if x.fi == fi]
@@ -813,7 +828,7 @@ def report_dict(rf):
             'anchors': {c: [{'target': a['target'], 'sigma': a['sigma'], 'dropped': a['dropped'],
                              'resid_sigma': _jf(a['resid'])} for a in ff.anchors[c]] for c in ff.anchors},
             'terminal': ff.terminal, 'steps': ff.steps, 'bad_cells': ff.bad_cells, 'bound_violations': ff.violations,
-            'partial': ff.partial, 'vendor_cells': ff.vendor_cells,
+            'partial': ff.partial, 'vendor_cells': ff.vendor_cells, 'notes': ff.notes, 'after': ff.after,
         }
     return out
 
@@ -828,6 +843,11 @@ def report_text(rf):
         for v in ff.vendor_cells:
             lines.append('  vendor path: cell c8=%d c6=%d c5=%d (%s) lacks %s'
                          % (tuple(v['cell']) + (', '.join(v['parts']), ', '.join(v['missing']))))
+        for n in ff.notes:
+            lines.append('  note (not blocking, quick calibration): ' + n)
+        for a in ff.after:
+            lines.append('  after: %s in cell c8=%d c6=%d c5=%d: %+.0f ppm, %+.0f urad against its anchor'
+                         % ((a['target'],) + tuple(a['cell']) + (a['mag_ppm'], a['pha_urad'])))
         for c in ff.rank:
             lines.append('  %s system rank %d of %d unknowns; residual ratio %.3g; levels %s; anchors dropped %s'
                          % (c, ff.rank[c][0], ff.rank[c][1], ff.resid[c]['all'],
